@@ -143,6 +143,7 @@ representations for option types.
 | `[u8; N]`, `&[u8; N]`, `&mut [u8; N]` parameters | `string` (bytes) | Literal lengths are checked before calling Rust. Successful mutable calls copy bytes back. |
 | `Cow<[u8]>` | `string` (bytes) | The generated bridge reconstructs owned `Cow` storage. |
 | `Vec<T>`, `&[T]` for scalar `T` | `array[T]` | |
+| A tuple of identical integer, float, or boolean types returned by Rust | `array[T]` | Fields keep their original order, including version triples such as `(u8, u8, u8)`. |
 | `Option<T>` for scalar `T` | `option[T]` | A cell handle, not the scalar itself. |
 | Supported `Option<String>` / `Option<Struct>` | nullable string / object handle | `None` is `0`; see the traps. |
 | `Result<T, E>` | the success value | Includes integer, boolean, and floating-point payloads in direct and awaited calls. An integer outside the Neutron `int` range or a Rust `Err` raises a catchable exception. |
@@ -151,7 +152,31 @@ representations for option types.
 | `&T` / `&mut T` | borrowed | A `&mut` parameter is a mutable borrow for the call. |
 | `self`, `&self`, `&mut self` | receiver | `Type_method(handle, …)`, also callable as `handle.method(…)`. |
 | Synchronous `&Self` / `&mut Self` receiver returns | `object[T]` | Retains the receiver handle after a pointer-identity check; no borrowed pointer escapes. |
+| `&mut impl fmt::Write`, `&mut dyn fmt::Write` | `string` | Rust appends to the supplied text. An `io::Write` sink uses raw bytes. Named writer parameters such as `W: fmt::Write` also work with `&mut W`. |
+| `impl fmt::Display` return | `string` | Rust formats the result during the call. A single-lifetime view with a recognized unconditional `Display` implementation in the same module can also return text. |
 | A unit enum variant | a value | `Enum::Variant` is a value, not a call. |
+
+A function such as `fn second<T>(a: T, b: T) -> T` gets four calls,
+`second_with_int`, `second_with_float`, `second_with_bool`, and
+`second_with_string`. The suffix selects the Rust type for every occurrence of
+`T`. This also works on methods of concrete types. This family covers a single
+unconstrained type passed directly by value with simple argument and return types.
+
+Supported public constants get zero-argument accessors. For example, with
+`data-encoding` in `[rust-deps]`, you can use its standard Base64 encoding directly.
+
+```neutron
+use @data_encoding
+
+fun main() {
+    var encoding = @data_encoding.BASE64()
+    say(@data_encoding.Encoding_encode_display(encoding, "Hi"))  // SGk=
+}
+```
+
+For a concrete type with an explicit `Display` implementation, `Type_fmt(value)`
+returns the formatted text. Other supported modes have their own names such as
+`Type_fmt_debug(value)` and `Type_fmt_lower_hex(value)`.
 
 Public struct fields get accessors for free — `Dashboard_new(…)` plus
 `Dashboard_set_latency(…)` and `Dashboard_latency(…)` appear with no code on

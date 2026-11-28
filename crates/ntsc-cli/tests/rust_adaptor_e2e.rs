@@ -402,6 +402,32 @@ fn scalar_bridges_work_from_neutron_in_direct_and_awaited_calls() {
         &project.0,
         "api/src/lib.rs",
         r#"
+        mod constants {
+            pub const ITEM: super::Item = super::Item(42);
+        }
+        pub use constants::ITEM as EXAMPLE;
+        pub struct Item(i64);
+        pub fn second<T>(_: T, b: T) -> T { b }
+        impl Item { pub fn identity<T>(&self, input: T) -> T { input } }
+        use std::fmt;
+        impl fmt::Display for Item {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "item {}", self.0) }
+        }
+        impl fmt::LowerHex for Item {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{:x}", self.0) }
+        }
+        pub const VERSION: (u8,u8,u8) = (1,7,9);
+        pub const HUGE: u128 = u128::MAX;
+        pub fn wide_tuple() -> (i128,i128) { (0, i128::MIN) }
+        pub fn write_text<W: fmt::Write>(out: &mut W) -> fmt::Result { out.write_str(" text") }
+        pub fn write_bytes(out: &mut dyn std::io::Write) -> std::io::Result<()> { out.write_all(b" bytes") }
+        pub fn fails(_: &mut impl fmt::Write) -> fmt::Result { Err(fmt::Error) }
+        pub fn display(value: &str) -> impl fmt::Display + '_ { value }
+        pub struct View<'a>(&'a str);
+        impl<'a> fmt::Display for View<'a> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.0) }
+        }
+        pub fn view(value: &str) -> View<'_> { View(value) }
         pub fn unicode(c: char) -> char { c }
         pub fn count(fail: bool) -> Result<i64, ()> { if fail { Err(()) } else { Ok(-42) } }
         pub fn fraction() -> Result<f32, ()> { Ok(-1.25) }
@@ -435,7 +461,27 @@ fn scalar_bridges_work_from_neutron_in_direct_and_awaited_calls() {
     };
     let output = run(r#"
         use @scalar_api
+        fun formatting() {
+            var item = @scalar_api.EXAMPLE()
+            var array[int] version = @scalar_api.VERSION()
+            say("" + version[1])
+            say(@scalar_api.second_with_int(77, -12))
+            if (@scalar_api.second_with_bool(false, true)) { say("generic bool") }
+            say(@scalar_api.Item_identity_with_string(item, "generic string"))
+            say(@scalar_api.Item_identity_with_float(item, -1.5))
+            say(@scalar_api.Item_fmt(item))
+            say(@scalar_api.Item_fmt_lower_hex(item))
+            var string output = "start"
+            @scalar_api.write_text(output)
+            @scalar_api.write_bytes(output)
+            say(@scalar_api.view(output))
+            say(@scalar_api.display("rendered"))
+            try { @scalar_api.fails(output) } catch (err) { say("write error") }
+            try { @scalar_api.wide_tuple() } catch (err) { say("tuple overflow") }
+            try { @scalar_api.HUGE() } catch (err) { say("constant overflow") }
+        }
         async fun main() -> int {
+            formatting()
             say(@scalar_api.unicode(128578))
             try { @scalar_api.unicode(55296) } catch (err) { say("invalid scalar") }
             try { @scalar_api.unicode(4294967361) } catch (err) { say("out of range") }
@@ -456,7 +502,7 @@ fn scalar_bridges_work_from_neutron_in_direct_and_awaited_calls() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
-    assert!(stdout.ends_with("128578\ninvalid scalar\nout of range\n-41\n-2.5\nenabled\nerror\noverflow\nasync integer\nasync float\nasync enabled\n"), "{stdout}");
+    assert!(stdout.ends_with("7\n-12\ngeneric bool\ngeneric string\n-1.5\nitem 42\n2a\nstart text bytes\nrendered\nwrite error\ntuple overflow\nconstant overflow\n128578\ninvalid scalar\nout of range\n-41\n-2.5\nenabled\nerror\noverflow\nasync integer\nasync float\nasync enabled\n"), "{stdout}");
     assert!(!stderr.contains("memory leak detected"), "{stderr}");
 
     let failed = run(r#"
