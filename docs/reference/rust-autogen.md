@@ -51,7 +51,11 @@ predicates. It preserves macro scope and host/default or requested feature
 gates; unknown custom build-script flags are disabled, not assumed enabled.
 Available path or exactly pinned cached dependency re-exports are scanned
 with their forwarded Cargo features. This is not general macro expansion or
-a compiler-derived API inventory.
+a compiler-derived API inventory in the default source scan. Generated
+`OUT_DIR` includes can supply Cargo build-script cfgs. With
+`experimental.rust_compiler_discovery = true`, a nightly Rust compiler
+expands the selected dependency before classification, including procedural
+macro outputs. The adaptor still checks which expanded signatures fit its ABI.
 
 ## Performance goals
 

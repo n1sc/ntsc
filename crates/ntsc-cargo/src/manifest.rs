@@ -86,6 +86,7 @@ pub struct Manifest {
     doc: toml::Value,
     /// The dependency table, kept ordered by name for stable output.
     pub rust_deps: BTreeMap<String, DependencySpec>,
+    pub compiler_discovery: bool,
 }
 
 impl Default for Manifest {
@@ -93,6 +94,7 @@ impl Default for Manifest {
         Self {
             doc: toml::Value::Table(toml::map::Map::new()),
             rust_deps: BTreeMap::new(),
+            compiler_discovery: false,
         }
     }
 }
@@ -126,7 +128,20 @@ impl Manifest {
                 rust_deps.insert(name.clone(), spec);
             }
         }
-        Ok(Self { doc, rust_deps })
+        let compiler_discovery = match doc
+            .get("experimental")
+            .and_then(|experiment| experiment.get("rust_compiler_discovery"))
+        {
+            None => false,
+            Some(setting) => setting.as_bool().ok_or_else(|| {
+                crate::CargoError("experimental.rust_compiler_discovery must be a boolean".into())
+            })?,
+        };
+        Ok(Self {
+            doc,
+            rust_deps,
+            compiler_discovery,
+        })
     }
 
     /// Whether `[rust-deps]` names `name`.

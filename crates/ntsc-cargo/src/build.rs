@@ -66,7 +66,13 @@ pub fn build_adaptors_with_native_links(
 
         let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
         let manifest_text = std::fs::read_to_string(adaptor.join("Cargo.toml")).unwrap_or_default();
-        let features = adaptor_cache_features(&manifest_text, &name);
+        let mut features = adaptor_cache_features(&manifest_text, &name);
+        // A nightly-expanded adaptor and a source-scanned adaptor may expose
+        // different symbols for the same crate version and Cargo features.
+        if let Ok(stamp) = std::fs::read_to_string(adaptor.join(".emit-stamp")) {
+            features.push(stamp);
+        }
+        features.push(compiler_identity()?);
         let features_hash = stable_cache_key(&name, &version, &target, profile, &features);
         let out_dir = cache
             .build_dir()
@@ -199,13 +205,7 @@ fn build_adaptor_bundle(
     write_bundle_file(&bundle.join("Cargo.toml"), &manifest_text)?;
     write_bundle_file(&bundle.join("src/lib.rs"), &source)?;
     inputs.push(manifest_text);
-    let compiler = std::process::Command::new("rustc").arg("-vV").output()?;
-    if !compiler.status.success() {
-        return Err(CargoError(
-            "rustc -vV failed while identifying the adaptor compiler".into(),
-        ));
-    }
-    inputs.push(String::from_utf8_lossy(&compiler.stdout).into_owned());
+    inputs.push(compiler_identity()?);
     let profile = if release { "release" } else { "debug" };
     let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
     let key = stable_cache_key("bundle", "1", &target, profile, &inputs);
@@ -389,6 +389,16 @@ fn stable_cache_key(
     format!("{hash:016x}")
 }
 
+fn compiler_identity() -> CargoResult<String> {
+    let compiler = std::process::Command::new("rustc").arg("-vV").output()?;
+    if !compiler.status.success() {
+        return Err(CargoError(
+            "rustc -vV failed while identifying the adaptor compiler".into(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&compiler.stdout).into_owned())
+}
+
 /// The dependency features that participate in an adaptor build, read
 /// back from its generated `Cargo.toml`: the dependency's own
 /// `features` list plus a `tokio` marker when async bridges pulled the
@@ -437,6 +447,7 @@ fn adaptor_needs_rebuild(adaptor: &Path, name: &str, archive: &Path) -> bool {
         .and_then(|metadata| metadata.modified())
         .unwrap_or(std::time::UNIX_EPOCH);
     [
+        adaptor.join(".emit-stamp"),
         adaptor.join("src").join("lib.rs"),
         adaptor.join("Cargo.toml"),
         adaptor.join(format!("{name}.export.json")),

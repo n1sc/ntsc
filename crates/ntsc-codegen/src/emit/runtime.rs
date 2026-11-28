@@ -167,6 +167,8 @@ pub(crate) fn declare_runtime_functions(
     declare!("ntsc_class_retain", void_ty, ptr);
     declare!("ntsc_class_release", void_ty, ptr);
 
+    declare!("ntsc_callback_i64_register", i64_ty, ptr);
+
     declare!("ntsc_shared_new", i64_ty, i64_ty);
 
     declare!("ntsc_shared_retain", i64_ty, i64_ty);

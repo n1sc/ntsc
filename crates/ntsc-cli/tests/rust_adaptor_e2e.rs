@@ -402,11 +402,16 @@ fn scalar_bridges_work_from_neutron_in_direct_and_awaited_calls() {
         &project.0,
         "api/src/lib.rs",
         r#"
+        mod generated { include!(concat!(env!("OUT_DIR"), "/api.rs")); }
+        pub use generated::generated_value;
         mod constants {
             pub const ITEM: super::Item = super::Item(42);
         }
         pub use constants::ITEM as EXAMPLE;
         pub struct Item(i64);
+        pub fn select<A, B>(_: A, first: B, _: A) -> B { first }
+        pub fn apply(n: i64, f: &dyn Fn(i64) -> i64) -> i64 { f(f(n)) }
+        impl Item { pub fn apply(&self, f: &mut dyn FnMut(i64) -> i64) -> i64 { f(self.0) } }
         pub fn second<T>(_: T, b: T) -> T { b }
         impl Item { pub fn identity<T>(&self, input: T) -> T { input } }
         use std::fmt;
@@ -437,6 +442,19 @@ fn scalar_bridges_work_from_neutron_in_direct_and_awaited_calls() {
     );
     write(
         &project.0,
+        "api/build.rs",
+        r##"
+        fn main() {
+            println!("cargo:rerun-if-env-changed=NTSC_FIXTURE_VALUE");
+            println!("cargo:rustc-cfg=has_generated_value");
+            let n = std::env::var("NTSC_FIXTURE_VALUE").unwrap().parse::<i64>().unwrap();
+            std::fs::write(std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("api.rs"),
+                format!("#[cfg(has_generated_value)] pub fn generated_value() -> i64 {{ {n} }}")).unwrap();
+        }
+    "##,
+    );
+    write(
+        &project.0,
         "neutron.toml",
         r#"
         [package]
@@ -449,25 +467,30 @@ fn scalar_bridges_work_from_neutron_in_direct_and_awaited_calls() {
         path = "api"
     "#,
     );
-    let run = |source: &str| {
+    let run_with = |source: &str, n: &str| {
         write(&project.0, "main.nt", source);
         std::process::Command::new(env!("CARGO_BIN_EXE_ntsc"))
             .arg("run")
+            .env("NTSC_FIXTURE_VALUE", n)
             .current_dir(&project.0)
             .env("NTSC_CARGO_HOME", project.0.join("cache"))
             .env("CARGO_NET_OFFLINE", "true")
             .output()
             .unwrap()
     };
+    let run = |source| run_with(source, "17");
     let output = run(r#"
         use @scalar_api
         fun formatting() {
             var item = @scalar_api.EXAMPLE()
             var array[int] version = @scalar_api.VERSION()
             say("" + version[1])
-            say(@scalar_api.second_with_int(77, -12))
+            say(@scalar_api.apply(5, fun(int n) -> int { return n * 2 }))
+            say(item.apply(fun(int n) -> int { return n - 10 }))
+            say(@scalar_api.select("ignored", 31, "ignored"))
+            say(@scalar_api.second(77, -12))
             if (@scalar_api.second_with_bool(false, true)) { say("generic bool") }
-            say(@scalar_api.Item_identity_with_string(item, "generic string"))
+            say(item.identity("generic string"))
             say(@scalar_api.Item_identity_with_float(item, -1.5))
             say(@scalar_api.Item_fmt(item))
             say(@scalar_api.Item_fmt_lower_hex(item))
@@ -481,7 +504,16 @@ fn scalar_bridges_work_from_neutron_in_direct_and_awaited_calls() {
             try { @scalar_api.HUGE() } catch (err) { say("constant overflow") }
         }
         async fun main() -> int {
+            say(@scalar_api.generated_value())
             formatting()
+            var int item = @scalar_api.EXAMPLE()
+            var int shared_item = item
+            say(@scalar_api.Item_fmt(shared_item))
+            var int async_item = await @scalar_api.EXAMPLE_async()
+            say(@scalar_api.Item_fmt(async_item))
+            var int x = -9
+            var int inferred = await @scalar_api.second_async(5, x)
+            say("" + inferred)
             say(@scalar_api.unicode(128578))
             try { @scalar_api.unicode(55296) } catch (err) { say("invalid scalar") }
             try { @scalar_api.unicode(4294967361) } catch (err) { say("out of range") }
@@ -502,8 +534,45 @@ fn scalar_bridges_work_from_neutron_in_direct_and_awaited_calls() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
-    assert!(stdout.ends_with("7\n-12\ngeneric bool\ngeneric string\n-1.5\nitem 42\n2a\nstart text bytes\nrendered\nwrite error\ntuple overflow\nconstant overflow\n128578\ninvalid scalar\nout of range\n-41\n-2.5\nenabled\nerror\noverflow\nasync integer\nasync float\nasync enabled\n"), "{stdout}");
+    assert!(stdout.ends_with("17\n7\n20\n32\n31\n-12\ngeneric bool\ngeneric string\n-1.5\nitem 42\n2a\nstart text bytes\nrendered\nwrite error\ntuple overflow\nconstant overflow\nitem 42\nitem 42\n-9\n128578\ninvalid scalar\nout of range\n-41\n-2.5\nenabled\nerror\noverflow\nasync integer\nasync float\nasync enabled\n"), "{stdout}");
     assert!(!stderr.contains("memory leak detected"), "{stderr}");
+
+    let refreshed = run_with(
+        r#"use @scalar_api
+        fun main() { say(@scalar_api.generated_value()) }
+    "#,
+        "23",
+    );
+    assert!(
+        refreshed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&refreshed.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&refreshed.stdout)
+            .trim_end()
+            .ends_with("23")
+    );
+
+    let invalid_callback = run(r#"
+        use @scalar_api
+        fun main() { say(@scalar_api.apply(5, 1)) }
+    "#);
+    assert!(
+        !invalid_callback.status.success()
+            && String::from_utf8_lossy(&invalid_callback.stderr)
+                .contains("requires a Neutron lambda")
+    );
+
+    let mismatch = run(r#"
+        use @scalar_api
+        fun main() { say(@scalar_api.second(1, "wrong")) }
+    "#);
+    let stderr = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(
+        !mismatch.status.success() && stderr.contains("cannot infer Rust generic arguments"),
+        "{stderr}"
+    );
 
     let failed = run(r#"
         use @scalar_api
@@ -517,4 +586,87 @@ fn scalar_bridges_work_from_neutron_in_direct_and_awaited_calls() {
         !failed.status.success() && stderr.contains("returned Err"),
         "{stderr}"
     );
+}
+
+#[test]
+#[ignore = "requires a nightly Rust toolchain selected for the fixture"]
+fn compiler_discovery_runs_derived_and_macro_generated_apis() {
+    let fixture =
+        Fixture(std::env::temp_dir().join(format!("ntsc_derived_api_{}", std::process::id())));
+    write(
+        &fixture.0,
+        "neutron.toml",
+        r#"
+        [package]
+        entry = "main.nt"
+        output = "derived"
+        compiler = ">=0.1.0"
+        [experimental]
+        rust_modules = true
+        rust_compiler_discovery = true
+        [rust-deps.derived_api]
+        path = "api"
+    "#,
+    );
+    write(
+        &fixture.0,
+        "macros/Cargo.toml",
+        "[package]\nname='test_macros'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    write(
+        &fixture.0,
+        "macros/src/lib.rs",
+        r#"
+        extern crate proc_macro;
+        #[proc_macro_derive(Answer)]
+        pub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+            "impl Item { pub fn answer() -> i64 { 42 } }".parse().unwrap()
+        }
+    "#,
+    );
+    write(
+        &fixture.0,
+        "api/Cargo.toml",
+        "[package]\nname='derived_api'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ntest_macros={path='../macros'}\n",
+    );
+    write(
+        &fixture.0,
+        "api/src/lib.rs",
+        r#"
+        #[derive(test_macros::Answer)] pub struct Item;
+        macro_rules! define { ($($id:ident => $v:expr),*) => { $(pub fn $id() -> i64 { $v })* }; }
+        define!(first => 7, second => 13);
+    "#,
+    );
+    write(
+        &fixture.0,
+        "main.nt",
+        r#"
+        use @derived_api
+        fun main() {
+            say(@derived_api.Item.answer())
+            say(@derived_api.first())
+            say(@derived_api.second())
+        }
+    "#,
+    );
+    for _ in 0..2 {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ntsc"))
+            .arg("run")
+            .current_dir(&fixture.0)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("NTSC_CARGO_HOME", fixture.0.join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .replace("\r\n", "\n")
+                .ends_with("42\n7\n13\n")
+        );
+    }
 }

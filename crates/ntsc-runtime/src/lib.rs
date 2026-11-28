@@ -1034,6 +1034,40 @@ pub extern "C" fn ntsc_async_sleep_poll(id: i64) -> i8 {
     registry::async_sleep_poll(id)
 }
 
+type IntCallback = extern "C" fn(i64) -> i64;
+thread_local! {
+    // Noncapturing Neutron lambdas have static code addresses. Reuse one
+    // key per function on this thread, including across reentrant calls.
+    static INT_CALLBACKS: std::cell::RefCell<Vec<IntCallback>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ntsc_callback_i64_register(function: IntCallback) -> i64 {
+    INT_CALLBACKS.with_borrow_mut(|callbacks| {
+        if let Some(i) = callbacks
+            .iter()
+            .position(|f| std::ptr::fn_addr_eq(*f, function))
+        {
+            return (i + 1) as i64;
+        }
+        callbacks.push(function);
+        callbacks.len() as i64
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ntsc_callback_i64_invoke(key: i64, value: i64) -> i64 {
+    let callback = usize::try_from(key)
+        .ok()
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| INT_CALLBACKS.with_borrow(|callbacks| callbacks.get(i).copied()));
+    match callback {
+        Some(function) if ntsc_exception_pending() == 0 => function(value),
+        Some(_) => 0,
+        None => ntsc_throw(registry::put_string("invalid Rust callback key".to_owned())),
+    }
+}
+
 /// Register an offloaded-blocking future: `work(arg)` runs on the worker pool
 /// and its result handle is yielded once the job completes. Returns the
 /// future handle.

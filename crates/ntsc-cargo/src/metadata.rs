@@ -117,6 +117,10 @@ pub enum ExportEntry {
 /// Neutron must await it (`_async` offloads and native `async` fns).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportTyped {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub packed_scalar: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generic_args: Vec<usize>,
     pub name: String,
     pub path: String,
     pub status: ApiStatus,
@@ -227,6 +231,8 @@ mod tests {
             module: "demo".into(),
             functions: vec![
                 ExportEntry::Typed(ExportTyped {
+                    packed_scalar: false,
+                    generic_args: Vec::new(),
                     name: "greet".into(),
                     path: "greet".into(),
                     status: ApiStatus::Typed,

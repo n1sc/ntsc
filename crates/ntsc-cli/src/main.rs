@@ -933,6 +933,7 @@ fn cmd_build(release: bool, test_mode: bool, json: bool) -> Result<PathBuf, CliE
                 &manifest,
                 dep,
                 &resolution.registry_dir,
+                release,
             )
             .map_err(|e| CliError::Plain(e.to_string()))?;
         }

@@ -18,6 +18,7 @@
 
 pub mod adaptor;
 pub mod build;
+mod build_output;
 pub mod cache;
 pub mod coverage;
 pub mod doc;

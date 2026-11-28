@@ -271,7 +271,7 @@ pub(crate) fn emit_statement_in_function<'ctx>(
                     init_val.ntsc_type.clone()
                 };
                 let ptr = fn_ctx.alloca(name.lexeme(), &inferred)?;
-                super::adopt_object_assignment(fn_ctx, name.lexeme(), init_expr)?;
+                super::adopt_object_assignment(fn_ctx, name.lexeme(), init_expr, &init_val)?;
 
                 if matches!(&inferred, Ty::View(..)) {
                     // Views are non-owning borrows: store the raw value

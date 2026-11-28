@@ -766,7 +766,9 @@ pub(crate) fn emit_top_level<'ctx>(
             body,
             ..
         } => {
-            emit_function(context, module, name, params, return_type, body)?;
+            super::with_local_object_types(|| {
+                emit_function(context, module, name, params, return_type, body)
+            })?;
         }
         Stmt::AsyncFunction { .. } => {}
         Stmt::Class {

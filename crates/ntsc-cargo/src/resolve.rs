@@ -111,7 +111,14 @@ pub fn resolve_and_fetch(
     manifest.write(manifest_path)?;
 
     for dep in &resolution.deps {
-        materialize_dep(cache, project_dir, manifest, dep, &resolution.registry_dir)?;
+        materialize_dep(
+            cache,
+            project_dir,
+            manifest,
+            dep,
+            &resolution.registry_dir,
+            false,
+        )?;
     }
 
     crate::manifest::write_lock(project_dir, &resolution.deps)?;
@@ -131,6 +138,7 @@ pub fn materialize_dep(
     manifest: &Manifest,
     dep: &LockedDep,
     registry_dir: &Path,
+    release: bool,
 ) -> CargoResult<()> {
     let spec = manifest.rust_deps.get(&dep.name);
     let dep_src = match spec.and_then(|spec| spec.path_spec()) {
@@ -148,6 +156,8 @@ pub fn materialize_dep(
             source: &dep_src,
             requested_features: features.as_ref(),
             dependency_spec: spec,
+            release,
+            compiler_discovery: manifest.compiler_discovery,
         },
     )?;
     Ok(())

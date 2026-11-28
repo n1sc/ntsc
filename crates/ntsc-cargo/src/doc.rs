@@ -305,6 +305,7 @@ fn friendly_type(label: &str) -> String {
         return format!("array[{}]", friendly_type(inner));
     }
     match label {
+        "fn(int)->int" => "fun(int) -> int".to_owned(),
         "bytes" => "string (bytes)".to_owned(),
         "" => "unknown".to_owned(),
         _ => label.to_owned(),
@@ -421,6 +422,15 @@ fn function_entry(
         html_escape(text(f, "name")),
         render_markdown(intro)
     );
+    if !items(f, "generic_args").is_empty() {
+        let path = text(f, "path").replace("::", ".");
+        let prefix = if f["async"] == true { "await " } else { "" };
+        let inferred = format!("{prefix}@{module}.{path}({})", names.join(", "));
+        entry.push_str(&format!(
+            "<p>Infer the Rust type arguments with <code>{}</code>.</p>",
+            html_escape(&inferred)
+        ));
+    }
     entry.push_str("<dl>");
     for (arg, name) in items(f, "params").iter().zip(&names) {
         let ty = friendly_type(text(arg, "type"));

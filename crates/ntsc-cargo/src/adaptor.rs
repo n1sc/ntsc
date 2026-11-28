@@ -39,6 +39,8 @@ use crate::metadata::{
 /// A discovered, marshalable free function of the dependency.
 #[derive(Debug, Clone)]
 pub struct Func {
+    /// Argument positions sharing the Rust function's inferred value type.
+    pub generic_args: Vec<usize>,
     /// The exported name (`encode`, or `Regex_new` for an impl method).
     pub name: String,
     /// The path used at the call site relative to the crate root
@@ -104,6 +106,7 @@ pub struct UnsupportedApi {
 /// Public API discovered in source, including entries that have no typed bridge.
 #[derive(Debug, Clone, Default)]
 pub struct DiscoveredApi {
+    needs_build_output: bool,
     pub functions: Vec<Func>,
     pub unsupported: Vec<UnsupportedApi>,
     /// Callback traits implemented by the adaptor (one generated
@@ -150,6 +153,8 @@ pub enum Skip {
 /// A tier-1 parameter type, mapped from the dependency's real signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParamKind {
+    /// A synchronous borrowed Fn or FnMut taking and returning i64.
+    IntCallback,
     /// `String` / `&str` — read from a string handle.
     Str,
     /// `Vec<u8>` / `&[u8]` / `[u8]` — read from the raw bytes of a string
@@ -435,6 +440,8 @@ pub struct AdaptorRequest<'a> {
     pub source: &'a Path,
     pub requested_features: Option<&'a std::collections::HashSet<String>>,
     pub dependency_spec: Option<&'a crate::manifest::DependencySpec>,
+    pub release: bool,
+    pub compiler_discovery: bool,
 }
 
 /// Emit (or refresh) the adaptor crate for `name` at `version`.
@@ -462,6 +469,8 @@ pub fn emit_adaptor(
             source: &dep_src,
             requested_features,
             dependency_spec,
+            release: false,
+            compiler_discovery: false,
         },
     )
 }
@@ -482,6 +491,8 @@ pub fn emit_adaptor_from_source(
         source: dep_src,
         requested_features,
         dependency_spec,
+        release,
+        compiler_discovery,
     } = *request;
     let dir = cache::project_deps_dir(project_dir).join(name);
     std::fs::create_dir_all(dir.join("src"))?;
@@ -499,6 +510,33 @@ pub fn emit_adaptor_from_source(
         project_dir,
         dep_src == cache.crate_src_path(name, version),
     );
+    let expanded = if compiler_discovery {
+        let manifest = adaptor_manifest(
+            name,
+            version,
+            dep_src,
+            false,
+            dependency_spec,
+            &Default::default(),
+        );
+        Some(crate::build_output::expanded(
+            project_dir,
+            cache,
+            name,
+            version,
+            &manifest,
+            release,
+        )?)
+    } else {
+        None
+    };
+    let fingerprint = if let Some(source) = &expanded {
+        let mut hash = 0xcbf29ce484222325;
+        fnv_feed(&mut hash, source.as_bytes());
+        format!("{fingerprint}-expanded-{hash:016x}")
+    } else {
+        fingerprint
+    };
     let stamp = dir.join(".emit-stamp");
     if adaptor_up_to_date(&dir, name, &stamp, &fingerprint) {
         return Ok(dir);
@@ -506,7 +544,61 @@ pub fn emit_adaptor_from_source(
 
     // Discover the crate's public API so the adaptor can expose every
     // marshalable `pub fn`.
-    let mut discovered = discover_public_api_with_features(dep_src, requested_features);
+    let cached_generated = std::fs::read_to_string(&stamp)
+        .ok()
+        .is_some_and(|s| s.starts_with(&format!("{fingerprint}:")));
+    let preliminary = if let Some(source) = expanded {
+        let file = syn::parse_file(&source).map_err(|error| {
+            crate::CargoError(format!(
+                "cannot parse compiler-expanded Rust source for `{name}`: {error}"
+            ))
+        })?;
+        Some(discover_with_output(
+            dep_src,
+            requested_features,
+            None,
+            Some(file),
+        ))
+    } else {
+        (!cached_generated).then(|| discover_public_api_with_features(dep_src, requested_features))
+    };
+    let (mut discovered, fingerprint) = match preliminary {
+        Some(api) if !api.needs_build_output => (api, fingerprint),
+        _ => {
+            let probe_manifest = adaptor_manifest(
+                name,
+                version,
+                dep_src,
+                false,
+                dependency_spec,
+                &Default::default(),
+            );
+            let view = crate::build_output::read(
+                project_dir,
+                cache,
+                name,
+                &probe_manifest,
+                &crate_source_root(dep_src),
+                release,
+            )?;
+            let mut hash = 0xcbf29ce484222325;
+            for field in view.cfgs.iter().chain(&view.features) {
+                fnv_feed(&mut hash, field.as_bytes());
+            }
+            fnv_feed(&mut hash, view.directory.to_string_lossy().as_bytes());
+            source_tree_digest(&view.directory, &mut hash, false);
+            let fingerprint = format!("{fingerprint}:{hash:016x}");
+            if adaptor_up_to_date(&dir, name, &stamp, &fingerprint) {
+                return Ok(dir);
+            }
+            let mut settings: std::collections::HashSet<_> = view.features.into_iter().collect();
+            settings.extend(view.cfgs.into_iter().map(|cfg| format!("cfg:{cfg}")));
+            (
+                discover_with_output(dep_src, Some(&settings), Some(&view.directory), None),
+                fingerprint,
+            )
+        }
+    };
     // Foreign owners resolve against the project's lockfile: pinned
     // versions, feature sets, and dependency edges. Unresolvable owners
     // demote their functions to `unsupported` (see `resolve_foreign_deps`).
@@ -574,7 +666,7 @@ pub fn emit_adaptor_from_source(
 /// output changes in a way that `API_METADATA_SCHEMA_VERSION` does not already
 /// capture — new marshalling rules, bridge templates, or type-tag encodings —
 /// so adaptors cached by the previous generator are re-emitted.
-pub const ADAPTOR_EMIT_REVISION: u32 = 10;
+pub const ADAPTOR_EMIT_REVISION: u32 = 11;
 
 /// FNV-1a fingerprint of every input that shapes a generated adaptor: the
 /// crate's identity and resolved features, a digest of its source tree (so an
@@ -948,7 +1040,7 @@ fn demote_unresolved_foreign(
 /// Rewriting identical bytes would bump the file's mtime, which both the
 /// project's archive-freshness check and cargo's own fingerprints read —
 /// an unchanged adaptor would rebuild on every `ntsc build`.
-fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
+pub(crate) fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
     if std::fs::read_to_string(path)
         .map(|existing| existing == content)
         .unwrap_or(false)
@@ -1235,6 +1327,7 @@ extern \"C\" {
     fn ntsc_throw(msg: i64) -> i64;
     fn ntsc_exception_pending() -> i8;
     fn ntsc_exception_take_message() -> i64;
+    fn ntsc_callback_i64_invoke(key: i64, value: i64) -> i64;
     fn ntsc_async_scalar_pack(value: i64) -> i64;
     fn ntsc_print_f64(val: f64);
     fn ntsc_async_op_new(work: extern \"C\" fn(i64) -> i64, arg: i64) -> i64;
@@ -1587,7 +1680,7 @@ pub fn ntsc_adaptor_{crate_escaped}_object_release(handle: i64) {{
             bridges.push(async_bridge_fn(&ctx, func));
         } else {
             bridges.push(bridge_fn(&ctx, func, &func.name));
-            if !func.name.ends_with("_async") {
+            if offload_alias(func) {
                 bridges.push(async_bridge_fn(&ctx, func));
             }
         }
@@ -1657,7 +1750,7 @@ fn callback_param_ty(ctx: &EmitCtx<'_>, kind: &ParamKind, rf: ParamRef) -> Strin
         ParamKind::Object(obj) => object_wrapped_expr(ctx, obj),
         // Nested callbacks never reach the emitter: the inventory skips
         // methods with callback-typed parameters.
-        ParamKind::Callback(_) => "i64".to_string(),
+        ParamKind::IntCallback | ParamKind::Callback(_) => "i64".to_string(),
     };
     match rf {
         ParamRef::Owned => owned,
@@ -1731,7 +1824,7 @@ fn callback_marshal_arg(ctx: &EmitCtx<'_>, index: usize, kind: &ParamKind, rf: P
                 "match {arg} {{ None => 0, Some(v) => unsafe {{ _ntsc_shared_put(v, \"{tag}\") }} }}"
             )
         }
-        (ParamKind::Callback(_), _) => "0".to_string(),
+        (ParamKind::IntCallback | ParamKind::Callback(_), _) => "0".to_string(),
     }
 }
 
@@ -1964,6 +2057,26 @@ fn emit_callback_bridges(ctx: &EmitCtx<'_>, callbacks: &[CallbackBridge]) -> Str
     sections.join("\n\n")
 }
 
+fn offload_alias(func: &Func) -> bool {
+    !func.is_async
+        && !func.is_field
+        && !func.name.ends_with("_async")
+        && !func.params.contains(&ParamKind::IntCallback)
+}
+
+fn packs_async_scalar(ret: &RetKind) -> bool {
+    matches!(
+        ret,
+        RetKind::Int(_)
+            | RetKind::Bool
+            | RetKind::Char
+            | RetKind::Float(_)
+            | RetKind::ResultInt
+            | RetKind::ResultBool
+            | RetKind::ResultFloat
+    )
+}
+
 /// Emit an offloaded bridge for an async Rust function. The worker executes
 /// the existing marshaling bridge on a worker thread, while the public symbol
 /// returns an `ntsc_async_op` handle consumed by the async state machine.
@@ -1976,19 +2089,16 @@ fn async_bridge_fn(ctx: &EmitCtx<'_>, func: &Func) -> String {
     } else {
         (format!("{bridge}_async"), bridge, String::new())
     };
-    let finish = match func.ret {
-        RetKind::ResultInt | RetKind::ResultBool | RetKind::ResultFloat => {
-            "unsafe { ntsc_async_scalar_pack(result) }"
-        }
-        _ => {
-            r#"unsafe {
+    let finish = if packs_async_scalar(&func.ret) {
+        "unsafe { ntsc_async_scalar_pack(result) }"
+    } else {
+        r#"unsafe {
         if ntsc_exception_pending() != 0 {
             let message = ntsc_exception_take_message();
             if message != 0 { return -message; }
         }
     }
     result"#
-        }
     };
     let args = (0..func.params.len())
         .map(|i| format!("a{i}: i64"))
@@ -2219,6 +2329,7 @@ fn bridge_fn(ctx: &EmitCtx<'_>, func: &Func, name: &str) -> String {
             )),
             // The callback key is passed through as-is; the generated
             // `__NtscCb_<T>::new(key)` wrapper is built at the call site.
+            ParamKind::IntCallback => arg_setup.push(format!("let mut {an} = move |value: i64| unsafe {{ ntsc_callback_i64_invoke({an}, value) }};")),
             ParamKind::Callback(_) => {}
         }
     }
@@ -2706,6 +2817,7 @@ fn export_manifest_content(
                     .cloned()
                     .unwrap_or_else(|| format!("arg{}", index + 1)),
                 help: match kind {
+                    ParamKind::IntCallback => Some("Pass a noncapturing Neutron lambda, for example fun(int n) -> int { return n + 1 }.".into()),
                     ParamKind::Char => Some("Unicode scalar value as an integer.".into()),
                     ParamKind::Duration => Some("Duration in milliseconds.".into()),
                     ParamKind::FixedBytes(len) => Some(format!("Exactly {len} bytes.")),
@@ -2723,6 +2835,8 @@ fn export_manifest_content(
             origin: ret_origin(&func.ret),
         };
         entries.push(ExportEntry::Typed(ExportTyped {
+            packed_scalar: func.is_async && packs_async_scalar(&func.ret),
+            generic_args: func.generic_args.clone(),
             name: func.name.clone(),
             path: func.call_path.clone(),
             status: ApiStatus::Typed,
@@ -2745,13 +2859,15 @@ fn export_manifest_content(
                 Some(func.doc.clone())
             },
         }));
-        if !func.is_async && !func.is_field && !func.name.ends_with("_async") {
+        if offload_alias(func) {
             let async_path = if let Some((prefix, method)) = func.call_path.rsplit_once("::") {
                 format!("{prefix}::{method}_async")
             } else {
                 format!("{}_async", func.call_path)
             };
             entries.push(ExportEntry::Typed(ExportTyped {
+                packed_scalar: packs_async_scalar(&func.ret),
+                generic_args: func.generic_args.clone(),
                 name: format!("{}_async", func.name),
                 path: async_path,
                 status: ApiStatus::Typed,
@@ -2774,6 +2890,8 @@ fn export_manifest_content(
             (format!("{prefix}_arg_str"), Some("int"), "string"),
         ] {
             entries.push(ExportEntry::Typed(ExportTyped {
+                packed_scalar: false,
+                generic_args: Vec::new(),
                 name: entry_name.clone(),
                 path: entry_name.clone(),
                 status: ApiStatus::Typed,
@@ -2864,6 +2982,7 @@ pub(crate) fn param_type_name(kind: &ParamKind) -> String {
         ParamKind::Float(_) => "float".into(),
         ParamKind::Duration => "int".into(),
         ParamKind::Object(obj) => format!("object[{}]", obj.path),
+        ParamKind::IntCallback => "fn(int)->int".into(),
         ParamKind::Callback(trait_path) => format!("callback[{trait_path}]"),
     }
 }
@@ -3527,6 +3646,15 @@ pub fn discover_public_api_with_features(
     dep_src: &Path,
     requested_features: Option<&std::collections::HashSet<String>>,
 ) -> DiscoveredApi {
+    discover_with_output(dep_src, requested_features, None, None)
+}
+
+fn discover_with_output(
+    dep_src: &Path,
+    requested_features: Option<&std::collections::HashSet<String>>,
+    output_dir: Option<&Path>,
+    expanded: Option<syn::File>,
+) -> DiscoveredApi {
     let root = crate_source_root(dep_src);
     if !root.is_file() {
         return DiscoveredApi::default();
@@ -3537,6 +3665,10 @@ pub fn discover_public_api_with_features(
     // platform-specific, and otherwise unreachable source before discovery
     // could filter it; `walk_file` already has the correct on-demand parser.
     let mut collector = FnCollector {
+        output_dir: output_dir.map(Path::to_path_buf),
+        source_root: dep_src
+            .canonicalize()
+            .unwrap_or_else(|_| dep_src.to_owned()),
         features: requested_features
             .cloned()
             .unwrap_or_else(|| crate_default_features(dep_src)),
@@ -3545,7 +3677,12 @@ pub fn discover_public_api_with_features(
     collector.index.direct_deps = direct_dep_names(dep_src);
     let mut visited = std::collections::HashSet::new();
     collector.index.public_chain.insert(Vec::new(), true);
-    collector.walk_file(&root, root.parent().unwrap_or(dep_src), &mut visited);
+    let parent = root.parent().unwrap_or(dep_src);
+    if let Some(file) = expanded {
+        collector.walk_items(file.items, parent, parent, &mut visited);
+    } else {
+        collector.walk_file(&root, parent, &mut visited);
+    }
     collector.walk_reexported_dependencies(dep_src, &mut visited);
     collector.index_reexported_modules();
     collector.index_non_send_types();
@@ -3698,6 +3835,12 @@ pub fn discover_public_api_with_features(
     // Behavior-bound parameters resolve after classification: the trait
     // inventory (plain `pub trait` defs plus macro-generated methods) and
     // the in-crate implementor edges are both complete only now.
+    let local_traits: std::collections::HashSet<_> = collector
+        .trait_defs
+        .iter()
+        .filter(|(_, item)| item.generics.params.is_empty())
+        .map(|(module, item)| (module.clone(), item.ident.to_string()))
+        .collect();
     let mut trait_inventory: HashMap<String, TraitInventory> = HashMap::new();
     for (module_path, trait_item) in std::mem::take(&mut collector.trait_defs) {
         if let Some((short, inventory)) = inventory_trait_def(
@@ -3733,6 +3876,56 @@ pub fn discover_public_api_with_features(
             });
     }
     let impl_edges = collect_impl_edges(&collector.impls, &collector.index, &mut exports_memo);
+    // A local trait can have a complete Rust implementation for an owned ABI
+    // value even when it cannot be implemented by a Neutron callback.
+    for (module, item) in &collector.impls {
+        let Some((None, path, _)) = &item.trait_ else {
+            continue;
+        };
+        let Some(name) = path.get_ident().map(ToString::to_string) else {
+            continue;
+        };
+        let key = (module.clone(), name.clone());
+        if !local_traits.contains(&key)
+            || !item.generics.params.is_empty()
+            || item.generics.where_clause.is_some()
+            || trait_inventory.get(&name).is_some_and(|i| i.usable)
+            || impl_edges.contains_key(&name)
+        {
+            continue;
+        }
+        let syn::Type::Path(ty) = item.self_ty.as_ref() else {
+            continue;
+        };
+        if ty.qself.is_some() {
+            continue;
+        }
+        let Some(last) = ty.path.segments.last() else {
+            continue;
+        };
+        let kind = match standard_trait_name(&ty.path, module, &collector.index).as_deref() {
+            Some("alloc::string::String" | "std::string::String") if last.arguments.is_none() => {
+                ParamKind::Str
+            }
+            Some("alloc::vec::Vec" | "std::vec::Vec")
+                if type_args(last)
+                    .is_some_and(|a| a.args.len() == 1 && first_type_arg(a).is_some_and(is_u8)) =>
+            {
+                ParamKind::Bytes
+            }
+            _ => continue,
+        };
+        collector
+            .index
+            .scalar_trait_inputs
+            .entry(key)
+            .and_modify(|previous| {
+                if previous.as_ref() != Some(&kind) {
+                    *previous = None;
+                }
+            })
+            .or_insert(Some(kind));
+    }
     // Adjacent functions in the same module see the same imports. Keep one
     // scoped table without retaining a crate-sized copy for every module.
     let mut additional = Vec::new();
@@ -3939,6 +4132,7 @@ pub fn discover_public_api_with_features(
         };
         let short_name = type_path.rsplit("::").next().unwrap_or(&type_path);
         collector.functions.push(Func {
+            generic_args: Vec::new(),
             name: sanitize_ident(&format!("{short_name}_new")),
             call_path: format!("{type_path}::new"),
             method_call: false,
@@ -3957,6 +4151,7 @@ pub fn discover_public_api_with_features(
             is_unsafe: false,
         });
         collector.functions.push(Func {
+            generic_args: Vec::new(),
             name: sanitize_ident(&format!("{short_name}_get")),
             // A by-value `get(self)` on a `Copy` newtype reads through a
             // method call on the borrowed handle, so polling an id never
@@ -3996,6 +4191,7 @@ pub fn discover_public_api_with_features(
         let short_name = type_path.rsplit("::").next().unwrap_or(&type_path);
         for nullary in ["empty", "all"] {
             collector.functions.push(Func {
+                generic_args: Vec::new(),
                 name: sanitize_ident(&format!("{short_name}_{nullary}")),
                 call_path: format!("{type_path}::{nullary}"),
                 method_call: false,
@@ -4016,6 +4212,7 @@ pub fn discover_public_api_with_features(
         }
         for binary in ["union", "intersection", "difference"] {
             collector.functions.push(Func {
+                generic_args: Vec::new(),
                 name: sanitize_ident(&format!("{short_name}_{binary}")),
                 call_path: format!("{type_path}::{binary}"),
                 method_call: false,
@@ -4128,9 +4325,10 @@ pub fn discover_public_api_with_features(
                     }
                     RetKind::Object(path.clone())
                 }
-                ParamKind::Callback(_) => continue,
+                ParamKind::Callback(_) | ParamKind::IntCallback => continue,
             };
             collector.functions.push(Func {
+                generic_args: Vec::new(),
                 name: sanitize_ident(&getter),
                 call_path: format!("{type_path}::{field_name}"),
                 method_call: false,
@@ -4157,6 +4355,7 @@ pub fn discover_public_api_with_features(
                 let setter = format!("{short_name}_set_{field_name}");
                 if taken_names.insert(setter.clone()) {
                     collector.functions.push(Func {
+                        generic_args: Vec::new(),
                         name: sanitize_ident(&setter),
                         call_path: format!("{type_path}::{field_name}"),
                         method_call: false,
@@ -4191,6 +4390,7 @@ pub fn discover_public_api_with_features(
         ) {
             let short_name = type_path.rsplit("::").next().unwrap_or(&type_path);
             collector.functions.push(Func {
+                generic_args: Vec::new(),
                 name: sanitize_ident(&format!("{short_name}_{variant_name}")),
                 call_path: format!("{type_path}::{variant_name}"),
                 method_call: false,
@@ -4257,6 +4457,7 @@ pub fn discover_public_api_with_features(
         }
         let short_name = type_path.rsplit("::").next().unwrap_or(&type_path);
         collector.functions.push(Func {
+            generic_args: Vec::new(),
             name: sanitize_ident(&format!("{short_name}_{variant_name}")),
             call_path: format!("{type_path}::{variant_name}"),
             method_call: false,
@@ -4301,6 +4502,7 @@ pub fn discover_public_api_with_features(
             continue;
         }
         collector.functions.push(Func {
+            generic_args: Vec::new(),
             name: bridge_name,
             call_path: format!("{type_path}::default"),
             method_call: false,
@@ -4349,6 +4551,7 @@ pub fn discover_public_api_with_features(
             continue;
         };
         additional.push(Func {
+            generic_args: Vec::new(),
             name: sanitize_ident(&exported),
             call_path: path,
             method_call: false,
@@ -4387,7 +4590,7 @@ pub fn discover_public_api_with_features(
         let mut occupied = std::collections::HashSet::new();
         for f in &out {
             occupied.insert(f.name.clone());
-            if !f.is_async && !f.is_field && !f.name.ends_with("_async") {
+            if offload_alias(f) {
                 occupied.insert(format!("{}_async", f.name));
             }
         }
@@ -4454,6 +4657,7 @@ pub fn discover_public_api_with_features(
         }
     }
     DiscoveredApi {
+        needs_build_output: collector.needs_build_output,
         functions: out,
         unsupported,
         callbacks,
@@ -4638,6 +4842,7 @@ enum UseEdge {
 /// are reachable from the root through `pub mod` chains.
 #[derive(Default)]
 struct CrateIndex {
+    scalar_trait_inputs: HashMap<(Vec<String>, String), Option<ParamKind>>,
     /// Public type names defined per module path (root = `[]`).
     pub_types: HashMap<Vec<String>, std::collections::HashSet<String>>,
     unsized_types: HashMap<Vec<String>, std::collections::HashSet<String>>,
@@ -5038,6 +5243,10 @@ fn qualify_foreign_ty(ty: &syn::Type, module_path: &[String], index: &CrateIndex
 /// functions and the module/re-export index needed to name impl types.
 #[derive(Default)]
 struct FnCollector {
+    needs_build_output: bool,
+    output_dir: Option<PathBuf>,
+    source_dir: PathBuf,
+    source_root: PathBuf,
     functions: Vec<Func>,
     features: std::collections::HashSet<String>,
     module_features: HashMap<Vec<String>, std::collections::HashSet<String>>,
@@ -5422,12 +5631,17 @@ impl FnCollector {
         // A file can define several modules through separate #[path] declarations.
         // Only an active recursion cycle should suppress a visit.
         visited.insert(canonical.clone());
+        let previous = std::mem::replace(
+            &mut self.source_dir,
+            path.parent().unwrap_or(module_dir).to_owned(),
+        );
         self.walk_items(
             file.items,
             module_dir,
             path.parent().unwrap_or(module_dir),
             visited,
         );
+        self.source_dir = previous;
         visited.remove(&canonical);
     }
 
@@ -5839,7 +6053,29 @@ impl FnCollector {
                     // expand to items in place, and the walk descends into
                     // them (`reqwest` gates its whole API behind
                     // `if_hyper! { mod async_impl; ... }`).
-                    if macro_item.mac.path.is_ident("macro_rules") {
+                    if macro_item.mac.path.is_ident("include")
+                        && self.crate_namespace.is_empty()
+                        && self.item_macro_in_scope("include").is_none()
+                        && let Some((generated, relative)) = included_source(&macro_item.mac)
+                    {
+                        self.needs_build_output |= generated;
+                        let base = if generated {
+                            self.output_dir.as_deref()
+                        } else {
+                            Some(self.source_dir.as_path())
+                        };
+                        if let Some(path) =
+                            base.and_then(|dir| dir.join(relative).canonicalize().ok())
+                            && (path.starts_with(&self.source_root)
+                                || self
+                                    .output_dir
+                                    .as_ref()
+                                    .is_some_and(|dir| path.starts_with(dir)))
+                        {
+                            let dir = path.parent().unwrap_or(module_dir);
+                            self.walk_file(&path, dir, visited);
+                        }
+                    } else if macro_item.mac.path.is_ident("macro_rules") {
                         if let Some(name) = &macro_item.ident
                             && let Some(expansion) = item_macro_expansion(&macro_item)
                         {
@@ -6725,6 +6961,46 @@ fn resolve_outer_mod(
     .map(|path| (path, child_dir))
 }
 
+/// Item-position includes commonly name a source literal or concatenate
+/// Cargo's OUT_DIR with a literal suffix. Only evaluate those two forms.
+fn included_source(mac: &syn::Macro) -> Option<(bool, PathBuf)> {
+    if let Ok(path) = mac.parse_body::<syn::LitStr>() {
+        return Some((false, PathBuf::from(path.value())));
+    }
+    let concat = mac.parse_body::<syn::ExprMacro>().ok()?.mac;
+    if !concat.path.is_ident("concat") {
+        return None;
+    }
+    let args = concat
+        .parse_body_with(syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated)
+        .ok()?;
+    let mut args = args.iter();
+    let syn::Expr::Macro(var) = args.next()? else {
+        return None;
+    };
+    if !var.mac.path.is_ident("env")
+        || var.mac.parse_body::<syn::LitStr>().ok()?.value() != "OUT_DIR"
+    {
+        return None;
+    }
+    let mut suffix = String::new();
+    for arg in args {
+        let syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(s),
+            ..
+        }) = arg
+        else {
+            return None;
+        };
+        suffix.push_str(&s.value());
+    }
+    // concat appends bytes, so a leading separator is required here.
+    let path = suffix
+        .strip_prefix('/')
+        .or_else(|| suffix.strip_prefix(std::path::MAIN_SEPARATOR))?;
+    Some((true, PathBuf::from(path)))
+}
+
 /// Whether every `#[cfg(...)]` attribute on an item evaluates to true
 /// under the adaptor's build view: the crate's default features, `test`
 /// off, and the host target assumed to satisfy non-feature predicates
@@ -6805,6 +7081,14 @@ fn eval_cfg(meta: &syn::Meta, features: &std::collections::HashSet<String>) -> b
                 .last()
                 .map(|segment| segment.ident.to_string())
                 .unwrap_or_default();
+            if let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(value),
+                ..
+            }) = &name_value.value
+                && features.contains(&format!("cfg:{key}={:?}", value.value()))
+            {
+                return true;
+            }
             match (key.as_str(), &name_value.value) {
                 (
                     "feature",
@@ -6852,7 +7136,7 @@ fn eval_cfg(meta: &syn::Meta, features: &std::collections::HashSet<String>) -> b
                 "test" | "doc" | "doctest" => false,
                 "unix" => cfg!(unix),
                 "windows" => cfg!(windows),
-                _ => false,
+                _ => features.contains(&format!("cfg:{ident}")),
             }
         }
     }
@@ -6952,7 +7236,13 @@ fn classify_fn(
     )
     .or_else(|| display_return(&fn_item.sig.output, module_path, index))?;
 
+    if (fn_item.sig.asyncness.is_some() || returns_future)
+        && params.contains(&ParamKind::IntCallback)
+    {
+        return None;
+    }
     Some(Func {
+        generic_args: Vec::new(),
         name: sanitize_ident(&fn_item.sig.ident.to_string()),
         call_path: if module_path.is_empty() {
             fn_item.sig.ident.to_string()
@@ -7210,6 +7500,7 @@ fn classify_impl(
                 bridge_name.push_str(&format!("_{mode}"));
             }
             additional.push(Func {
+                generic_args: Vec::new(),
                 name: bridge_name,
                 call_path: bridge_path,
                 method_call: true,
@@ -7425,6 +7716,18 @@ fn classify_impl(
             continue;
         };
 
+        if (fn_item.sig.asyncness.is_some() || returns_future)
+            && params.contains(&ParamKind::IntCallback)
+        {
+            unsupported.push(impl_unsupported(
+                bridge_name,
+                bridge_path,
+                crate::metadata::ApiStatus::Unsupported,
+                "borrowed Neutron callbacks require a synchronous Rust call",
+                render_sig(&fn_item.sig),
+            ));
+            continue;
+        }
         if let Some(ref_kind) = receiver {
             // Method: the receiver becomes the leading object handle,
             // named by the root-callable type path.
@@ -7439,6 +7742,7 @@ fn classify_impl(
             &mut out,
             additional,
             Func {
+                generic_args: Vec::new(),
                 name: std::mem::take(&mut bridge_name),
                 call_path: std::mem::take(&mut bridge_path),
                 // Trait methods are invoked through method-call syntax on the
@@ -8259,6 +8563,63 @@ fn writer_kind(
     }
 }
 
+/// No Send/Sync or static bounds: Rust may invoke this borrowed callback
+/// only on the calling thread while the Neutron call is active.
+fn borrowed_int_callback(ty: &syn::Type) -> Option<ParamRef> {
+    let syn::Type::Reference(reference) = ty else {
+        return None;
+    };
+    if reference
+        .lifetime
+        .as_ref()
+        .is_some_and(|lt| lt.ident == "static")
+    {
+        return None;
+    }
+    let syn::Type::TraitObject(obj) = reference.elem.as_ref() else {
+        return None;
+    };
+    if obj.bounds.len() != 1 {
+        return None;
+    }
+    let syn::TypeParamBound::Trait(bound) = obj.bounds.first()? else {
+        return None;
+    };
+    let tail = bound.path.segments.last()?;
+    let name = tail.ident.to_string();
+    if !matches!(name.as_str(), "Fn" | "FnMut")
+        || (name == "FnMut" && reference.mutability.is_none())
+    {
+        return None;
+    }
+    let path: Vec<_> = bound
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    if path.len() != 1
+        && !(path.len() == 3 && matches!(path[0].as_str(), "std" | "core") && path[1] == "ops")
+    {
+        return None;
+    }
+    let syn::PathArguments::Parenthesized(args) = &tail.arguments else {
+        return None;
+    };
+    let int = |ty: &syn::Type| matches!(ty, syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident("i64"));
+    if args.inputs.len() != 1
+        || !int(args.inputs.first()?)
+        || !matches!(&args.output, syn::ReturnType::Type(_, ty) if int(ty))
+    {
+        return None;
+    }
+    Some(if reference.mutability.is_some() {
+        ParamRef::MutRef
+    } else {
+        ParamRef::Ref
+    })
+}
+
 fn classify_call_param(
     ty: &syn::Type,
     module: &[String],
@@ -8266,6 +8627,9 @@ fn classify_call_param(
     known_types: Option<&HashMap<String, String>>,
     index: &CrateIndex,
 ) -> Option<(ParamKind, ParamRef)> {
+    if let Some(borrow) = borrowed_int_callback(ty) {
+        return Some((ParamKind::IntCallback, borrow));
+    }
     if let syn::Type::Reference(r) = ty
         && r.mutability.is_some()
         && !r.lifetime.as_ref().is_some_and(|lt| lt.ident == "static")
@@ -8278,6 +8642,11 @@ fn classify_call_param(
         if let Some(kind) = bounds.and_then(|b| writer_kind(b, module, index)) {
             return Some((kind, ParamRef::MutRef));
         }
+    }
+    if let syn::Type::ImplTrait(t) = ty
+        && let Some(kind) = local_trait_input(&t.bounds, module, index)
+    {
+        return Some((kind, ParamRef::Owned));
     }
     classify_param_with_ref(ty, concretized, known_types, index)
 }
@@ -8359,23 +8728,22 @@ fn is_receiver_self(ty: &syn::Type, struct_name: Option<&str>) -> bool {
         }
 }
 
-/// One unconstrained value parameter inferred from a direct Rust argument.
-fn value_generic(sig: &syn::Signature) -> Option<&syn::Ident> {
-    if sig.generics.params.len() != 1 || sig.generics.where_clause.is_some() {
+/// Direct value parameters are independently inferred from their arguments.
+fn value_generics(sig: &syn::Signature) -> Option<Vec<&syn::Ident>> {
+    let count = sig.generics.params.len();
+    if count == 0
+        || 4_usize.checked_pow(u32::try_from(count).ok()?)? > MAX_MONO_FAMILY
+        || sig.generics.where_clause.is_some()
+    {
         return None;
     }
-    let generic = sig.generics.type_params().next()?;
-    if !generic.bounds.is_empty() {
-        return None;
-    }
-    let mut inferred = false;
+    let mut arguments = Vec::new();
     for input in &sig.inputs {
         if let syn::FnArg::Typed(arg) = input {
             let syn::Type::Path(ty) = arg.ty.as_ref() else {
                 return None;
             };
-            let name = ty.path.get_ident()?;
-            inferred |= name == &generic.ident;
+            arguments.push(ty.path.get_ident()?);
         }
     }
     if let syn::ReturnType::Type(_, out) = &sig.output
@@ -8384,24 +8752,30 @@ fn value_generic(sig: &syn::Signature) -> Option<&syn::Ident> {
     {
         return None;
     }
-    inferred.then_some(&generic.ident)
+    sig.generics
+        .params
+        .iter()
+        .map(|param| {
+            let syn::GenericParam::Type(generic) = param else {
+                return None;
+            };
+            (generic.bounds.is_empty() && arguments.contains(&&generic.ident))
+                .then_some(&generic.ident)
+        })
+        .collect()
 }
 
-/// Generate one ABI per Neutron value type. All occurrences of T in a call
-/// use the same concrete type, including its return value.
 fn push_value_specializations(
     out: &mut Vec<Func>,
     additional: &mut Vec<Func>,
     func: Func,
     sig: &syn::Signature,
 ) {
-    let Some(generic) = value_generic(sig) else {
+    let Some(generics) = value_generics(sig) else {
         out.push(func);
         return;
     };
-    let returns_generic = matches!(&sig.output, syn::ReturnType::Type(_, ty)
-        if matches!(ty.as_ref(), syn::Type::Path(p) if p.path.is_ident(generic)));
-    for (label, kind, ret) in [
+    let kinds = [
         (
             "int",
             ParamKind::Int("i64".into()),
@@ -8414,20 +8788,32 @@ fn push_value_specializations(
         ),
         ("bool", ParamKind::Bool, RetKind::Bool),
         ("string", ParamKind::Str, RetKind::Str),
-    ] {
-        let mut variant = func.clone();
-        variant.name.push_str(&format!("_with_{label}"));
-        for (input, param) in sig.inputs.iter().zip(&mut variant.params) {
-            if matches!(input, syn::FnArg::Typed(arg) if matches!(arg.ty.as_ref(), syn::Type::Path(p) if p.path.is_ident(generic)))
-            {
-                *param = kind.clone();
+    ];
+    let mut variants = vec![func];
+    for generic in generics {
+        let positions: Vec<_> = sig.inputs.iter().enumerate().filter_map(|(i, arg)| {
+            matches!(arg, syn::FnArg::Typed(arg) if matches!(arg.ty.as_ref(), syn::Type::Path(p) if p.path.is_ident(generic))).then_some(i)
+        }).collect();
+        let returned = matches!(&sig.output, syn::ReturnType::Type(_, ty)
+            if matches!(ty.as_ref(), syn::Type::Path(p) if p.path.is_ident(generic)));
+        let mut next = Vec::with_capacity(variants.len() * kinds.len());
+        for base in variants {
+            for (label, kind, ret) in &kinds {
+                let mut variant = base.clone();
+                variant.name.push_str(&format!("_with_{label}"));
+                for &position in &positions {
+                    variant.generic_args.push(position);
+                    variant.params[position] = kind.clone();
+                }
+                if returned {
+                    variant.ret = ret.clone();
+                }
+                next.push(variant);
             }
         }
-        if returns_generic {
-            variant.ret = ret;
-        }
-        additional.push(variant);
+        variants = next;
     }
+    additional.extend(variants);
 }
 
 /// Map each generic type parameter to the concrete marshaling kind it
@@ -8443,10 +8829,15 @@ fn generic_concretizations(
     known_types: Option<&HashMap<String, String>>,
     index: &CrateIndex,
 ) -> Option<HashMap<String, ParamKind>> {
-    if let Some(name) = value_generic(sig) {
+    if let Some(names) = value_generics(sig) {
         // Classify one representative signature through the ordinary checks.
         // push_value_specializations instantiates the rest after classification.
-        return Some(HashMap::from([(name.to_string(), ParamKind::Str)]));
+        return Some(
+            names
+                .into_iter()
+                .map(|name| (name.to_string(), ParamKind::Str))
+                .collect(),
+        );
     }
     let generics = &sig.generics;
     let output = &sig.output;
@@ -8481,7 +8872,10 @@ fn generic_concretizations(
                 if matches!(t.ty.as_ref(), syn::Type::Reference(r) if r.mutability.is_some()
                     && matches!(r.elem.as_ref(), syn::Type::Path(p) if p.path.is_ident(&type_param.ident)))))
         });
-        let kind = writer.or_else(|| concretize_trait_bounds(&bounds, known_types, index))?;
+        let local_impl = local_trait_input(&bounds, module, index);
+        let kind = writer
+            .or(local_impl)
+            .or_else(|| concretize_trait_bounds(&bounds, known_types, index))?;
         if matches!(kind, ParamKind::Callback(_))
             && type_in_output(&type_param.ident.to_string(), output)
         {
@@ -8490,6 +8884,27 @@ fn generic_concretizations(
         map.insert(type_param.ident.to_string(), kind);
     }
     Some(map)
+}
+
+fn local_trait_input(
+    bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>,
+    module: &[String],
+    index: &CrateIndex,
+) -> Option<ParamKind> {
+    if bounds.len() != 1 {
+        return None;
+    }
+    let syn::TypeParamBound::Trait(bound) = bounds.first()? else {
+        return None;
+    };
+    if bound.lifetimes.is_some() || !matches!(bound.modifier, syn::TraitBoundModifier::None) {
+        return None;
+    }
+    let name = bound.path.get_ident()?.to_string();
+    index
+        .scalar_trait_inputs
+        .get(&(module.to_vec(), name))?
+        .clone()
 }
 
 /// Whether a bare type name is mentioned anywhere in a return type.
@@ -12649,7 +13064,7 @@ mod tests {
         let lib = emit_lib("scopes", &discovered);
         assert!(lib.contains("ntsc_exception_pending()"));
         assert!(lib.contains("ntsc_exception_take_message()"));
-        assert!(lib.contains("return -message"));
+        assert!(lib.contains("ntsc_async_scalar_pack(result)"));
     }
 
     /// Generic declarations never resolve as concrete types through the

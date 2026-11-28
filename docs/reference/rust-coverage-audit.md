@@ -163,6 +163,28 @@ with versions, counts, function paths, and rejection reasons. It does not
 resolve inspected crates, create `.ntsc` adapters, or maintain a second
 Cargo target tree. Redirect stdout if a machine-readable snapshot is needed.
 
+## November 28 interop checks
+
+The default-feature source scan for the ten cached versions of base64, bytes,
+chrono, data-encoding, log, rand, regex, serde_json, unicode-ident and url
+produced 1,672 typed exports, 970 unsupported entries and 11 conditional
+entries. At commit `93680a6` the same sources produced 1,660, 976 and 11
+respectively. Each generated adaptor passed an offline Cargo check.
+
+Six newly callable Rust methods account for the difference. Both the text and
+byte regex types gained `replace`, `replace_all` and `replacen`, each with
+an offloaded alias. A Neutron executable replaced digit runs in `a12b34`
+with `X` and letter runs with `_`, producing `aXbX` and `_12_34`
+respectively. The same program ran with nightly compiler discovery enabled.
+The totals above describe the default source scan only.
+
+Separate executable fixtures checked independent generic arguments, typed
+synchronous callbacks, async object cleanup, Cargo build-script regeneration,
+and nightly discovery of a derived method and repeated macro-generated
+functions. Capturing callbacks, arbitrary const-generic instantiations,
+escaping Rust borrows, direct Rust macro invocation and unsafe contracts
+remain outside this coverage.
+
 ## Reproduce generated-adaptor checks
 
 From the repository root, emit into a scratch project and check its manifest:

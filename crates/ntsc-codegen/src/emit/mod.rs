@@ -107,6 +107,47 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
+#[derive(Debug, PartialEq)]
+struct RustValueVariant {
+    arguments: Vec<(usize, Ty)>,
+    arity: usize,
+    bridge: String,
+}
+
+type RustCallbackArgs = (usize, Vec<usize>);
+
+thread_local! {
+    static RUST_CALLBACK_ARGS: RefCell<HashMap<RustOriginKey, RustCallbackArgs>> = RefCell::new(HashMap::new());
+    static RUST_PACKED_SCALARS: RefCell<HashSet<(String, String)>> = RefCell::new(HashSet::new());
+    static RUST_VALUE_VARIANTS: RefCell<HashMap<(String, String), Vec<RustValueVariant>>> = RefCell::new(HashMap::new());
+}
+
+fn select_rust_bridge(
+    crate_name: &str,
+    path: &str,
+    arity: usize,
+    argument_type: impl Fn(usize) -> Option<Ty>,
+) -> Result<String, crate::CodegenError> {
+    RUST_VALUE_VARIANTS.with(|families| {
+        let families = families.borrow();
+        let Some(variants) = families.get(&table_key(crate_name, path)) else {
+            return Ok(path.to_owned());
+        };
+        for v in variants {
+            if arity == v.arity
+                && v.arguments
+                    .iter()
+                    .all(|(i, ty)| argument_type(*i).as_ref() == Some(ty))
+            {
+                return Ok(v.bridge.clone());
+            }
+        }
+        Err(crate::CodegenError::LLVMError(format!(
+            "cannot infer Rust generic arguments for `@{crate_name}.{path}` from these arguments"
+        )))
+    })
+}
+
 type RustMethodKey = (String, String, String);
 type RustMethodValue = (String, String);
 
@@ -136,6 +177,12 @@ pub fn set_rust_export_types(project_dir: &std::path::Path) {
     RUST_RETURN_TYPES.with(|returns| {
         let mut returns = returns.borrow_mut();
         returns.clear();
+        RUST_ASYNC_TYPES.with(|m| m.borrow_mut().clear());
+        RUST_ORIGINS.with(|m| m.borrow_mut().clear());
+        RUST_VALUE_VARIANTS.with(|m| m.borrow_mut().clear());
+        RUST_PACKED_SCALARS.with(|m| m.borrow_mut().clear());
+        RUST_CALLBACK_ARGS.with(|m| m.borrow_mut().clear());
+        RUST_OBJECT_VARS.with(|m| m.borrow_mut().clear());
         RUST_PATH_NAMES.with(|paths| paths.borrow_mut().clear());
         RUST_METHODS.with(|methods| {
             let mut methods = methods.borrow_mut();
@@ -156,13 +203,61 @@ pub fn set_rust_export_types(project_dir: &std::path::Path) {
                 let Ok(content) = std::fs::read_to_string(&manifest) else {
                     continue;
                 };
+                let crate_name = normalized_crate_name(dir_name);
+                let mut family_returns: HashMap<String, Option<(String, Option<String>)>> =
+                    HashMap::new();
                 for func in parse_export_functions(&content) {
-                    let crate_name = normalized_crate_name(dir_name);
+                    if let Some(positions) = func.callback_args {
+                        RUST_CALLBACK_ARGS.with(|m| {
+                            m.borrow_mut()
+                                .insert(table_key(&crate_name, &func.name), positions)
+                        });
+                    }
+                    if func.packed_scalar {
+                        RUST_PACKED_SCALARS
+                            .with(|m| m.borrow_mut().insert(table_key(&crate_name, &func.name)));
+                    }
                     returns.insert(table_key(&crate_name, &func.name), func.ret.clone());
+                    let is_generic = func.variant.is_some();
+                    if let Some(variant) = func.variant {
+                        let signature = (func.ret.clone(), func.ret_origin.clone());
+                        family_returns
+                            .entry(func.path.clone())
+                            .and_modify(|v| {
+                                if v.as_ref() != Some(&signature) {
+                                    *v = None;
+                                }
+                            })
+                            .or_insert(Some(signature));
+                        RUST_VALUE_VARIANTS.with(|m| {
+                            m.borrow_mut()
+                                .entry(table_key(&crate_name, &func.path))
+                                .or_default()
+                                .push(variant)
+                        });
+                        RUST_ASYNC_TYPES.with(|m| {
+                            m.borrow_mut()
+                                .insert(table_key(&crate_name, &func.path), func.is_async)
+                        });
+                        if let Some(receiver) = func.param0.as_deref().and_then(object_type_path)
+                            && let Some((parent, method)) = func.path.rsplit_once("::")
+                            && parent == receiver
+                        {
+                            methods.insert(
+                                (crate_name.clone(), receiver, method.to_owned()),
+                                (func.path.clone(), func.ret.clone()),
+                            );
+                        }
+                    }
                     RUST_PATH_NAMES.with(|paths| {
-                        paths
-                            .borrow_mut()
-                            .insert(table_key(&crate_name, &func.path), func.name.clone());
+                        paths.borrow_mut().insert(
+                            table_key(&crate_name, &func.path),
+                            if is_generic {
+                                func.path.clone()
+                            } else {
+                                func.name.clone()
+                            },
+                        );
                     });
                     RUST_ASYNC_TYPES.with(|async_types| {
                         async_types
@@ -196,6 +291,16 @@ pub fn set_rust_export_types(project_dir: &std::path::Path) {
                             (owner, type_path, method.to_string()),
                             (func.name, func.ret),
                         );
+                    }
+                }
+                for (path, signature) in family_returns {
+                    if let Some((label, origin)) = signature {
+                        let key = table_key(&crate_name, &path);
+                        returns.insert(key.clone(), label);
+                        RUST_ORIGINS.with(|m| {
+                            m.borrow_mut()
+                                .insert(key, (None, origin.as_deref().map(normalized_crate_name)))
+                        });
                     }
                 }
             }
@@ -280,6 +385,9 @@ fn method_name_for(exported: &str, short: &str) -> Option<String> {
 /// first params and returns (`None` for local types).
 #[derive(Debug, PartialEq)]
 struct ExportFn {
+    callback_args: Option<RustCallbackArgs>,
+    packed_scalar: bool,
+    variant: Option<RustValueVariant>,
     name: String,
     path: String,
     param0: Option<String>,
@@ -331,7 +439,48 @@ fn parse_export_functions(content: &str) -> Vec<ExportFn> {
                 .get("async")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
+            let variant = entry.get("generic_args").and_then(|indices| {
+                let params = entry.get("params")?.as_array()?;
+                let indices = indices.as_array()?;
+                if indices.is_empty() {
+                    return None;
+                }
+                let arguments = indices
+                    .iter()
+                    .map(|index| {
+                        let i = usize::try_from(index.as_u64()?).ok()?;
+                        let ty = match params.get(i)?.get("type")?.as_str()? {
+                            "int" => Ty::Int,
+                            "bool" => Ty::Bool,
+                            "float" => Ty::Float,
+                            "string" => Ty::String,
+                            _ => return None,
+                        };
+                        Some((i, ty))
+                    })
+                    .collect::<Option<_>>()?;
+                Some(RustValueVariant {
+                    arguments,
+                    arity: params.len(),
+                    bridge: name.into(),
+                })
+            });
+            let callback_args = entry.get("params").and_then(|params| {
+                let params = params.as_array()?;
+                let positions: Vec<_> = params
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| (p.get("type")?.as_str()? == "fn(int)->int").then_some(i))
+                    .collect();
+                (!positions.is_empty()).then_some((params.len(), positions))
+            });
             Some(ExportFn {
+                callback_args,
+                packed_scalar: entry
+                    .get("packed_scalar")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                variant,
                 name: name.to_string(),
                 path: path.to_string(),
                 param0,
@@ -433,6 +582,15 @@ pub(crate) fn set_rust_object_var(var_name: &str, object: Option<(String, String
     });
 }
 
+/// Object types belong to one emitted function. Names in the caller must
+/// survive nested function emission without being visible to the callee.
+fn with_local_object_types<T>(emit: impl FnOnce() -> T) -> T {
+    let outer = RUST_OBJECT_VARS.take();
+    let result = emit();
+    RUST_OBJECT_VARS.set(outer);
+    result
+}
+
 /// The Rust object type held by `var_name`, if tracked.
 pub(crate) fn rust_object_var(var_name: &str) -> Option<(String, String)> {
     RUST_OBJECT_VARS.with(|vars| vars.borrow().get(var_name).cloned())
@@ -495,6 +653,38 @@ pub(crate) fn emit_object_retain<'ctx>(
         .into_int_value())
 }
 
+fn frame_object_slot<'ctx>(
+    fn_ctx: &FunctionContext<'ctx, '_>,
+    name: &str,
+) -> Result<Option<PointerValue<'ctx>>, crate::CodegenError> {
+    fn_ctx
+        .async_layout
+        .and_then(|layout| layout.object_slots.get(name))
+        .map(|&i| fn_ctx.future_field(i))
+        .transpose()
+}
+
+fn drop_frame_object<'ctx>(
+    fn_ctx: &mut FunctionContext<'ctx, '_>,
+    slot: PointerValue<'ctx>,
+) -> Result<(), crate::CodegenError> {
+    let ty = fn_ctx.context.i64_type();
+    let release = fn_ctx
+        .module
+        .get_function("ntsc_shared_object_release")
+        .unwrap_or_else(|| {
+            fn_ctx.module.add_function(
+                "ntsc_shared_object_release",
+                fn_ctx.context.void_type().fn_type(&[ty.into()], false),
+                Some(inkwell::module::Linkage::External),
+            )
+        });
+    let handle = fn_ctx.builder.build_load(ty, slot, "frame_object")?;
+    fn_ctx.builder.build_store(slot, ty.const_zero())?;
+    fn_ctx.builder.build_call(release, &[handle.into()], "")?;
+    Ok(())
+}
+
 /// Release the object held by `name`'s slot, if the name is tracked.
 /// Safe to call unconditionally: untracked names, null handles, and stale
 /// ids release as no-ops.
@@ -502,6 +692,9 @@ pub(crate) fn release_tracked_object<'ctx>(
     fn_ctx: &mut FunctionContext<'ctx, '_>,
     name: &str,
 ) -> Result<(), crate::CodegenError> {
+    if let Some(slot) = frame_object_slot(fn_ctx, name)? {
+        return drop_frame_object(fn_ctx, slot);
+    }
     let Some((crate_name, _)) = rust_object_var(name) else {
         return Ok(());
     };
@@ -605,29 +798,36 @@ pub(crate) fn adopt_object_assignment<'ctx>(
     fn_ctx: &mut FunctionContext<'ctx, '_>,
     dest: &str,
     value: &Expr,
+    emitted: &TypedValue<'ctx>,
 ) -> Result<(), crate::CodegenError> {
     if let Some((crate_name, type_path)) = call::fresh_object_call(value) {
         // Consumed handles release as a no-op; a retained receiver result
         // still needs the replaced slot's reference released.
         release_tracked_object(fn_ctx, dest)?;
+        if let Some(slot) = frame_object_slot(fn_ctx, dest)? {
+            fn_ctx
+                .builder
+                .build_store(slot, call::coerce_to_i64(fn_ctx, emitted.value)?)?;
+        }
         set_rust_object_var(dest, Some((crate_name, type_path)));
         return Ok(());
     }
     if let Expr::Variable { name: source } = value
         && let Some((crate_name, type_path)) = rust_object_var(source.lexeme())
     {
-        if let Some((ptr, _)) = fn_ctx
-            .variables
-            .get(source.lexeme())
-            .map(|(p, t)| (*p, t.clone()))
-        {
-            let handle = fn_ctx
+        let handle = if let Some(slot) = frame_object_slot(fn_ctx, source.lexeme())? {
+            fn_ctx
                 .builder
-                .build_load(fn_ctx.context.i64_type(), ptr, "shared_obj")?
-                .into_int_value();
-            emit_object_retain(fn_ctx, &crate_name, handle)?;
-        }
+                .build_load(fn_ctx.context.i64_type(), slot, "shared_frame_object")?
+                .into_int_value()
+        } else {
+            call::coerce_to_i64(fn_ctx, emitted.value)?
+        };
+        let retained = emit_object_retain(fn_ctx, &crate_name, handle)?;
         release_tracked_object(fn_ctx, dest)?;
+        if let Some(slot) = frame_object_slot(fn_ctx, dest)? {
+            fn_ctx.builder.build_store(slot, retained)?;
+        }
         set_rust_object_var(dest, Some((crate_name, type_path)));
         return Ok(());
     }
