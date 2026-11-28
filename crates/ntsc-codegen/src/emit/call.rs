@@ -151,9 +151,9 @@ fn lower_rust_call_result<'ctx>(
     // assignment picks up ownership from the call shape itself (see
     // `fresh_object_call`), so no global state is needed here.
     let ret_ty = match label.as_deref() {
-        Some("bool") => Ty::Bool,
-        Some("int") => Ty::Int,
-        Some("float") => Ty::Float,
+        Some("bool" | "result[bool]") => Ty::Bool,
+        Some("int" | "result[int]") => Ty::Int,
+        Some("float" | "result[float]") => Ty::Float,
         Some("void") => Ty::Void,
         Some(label) if label.starts_with("object[") || label.starts_with("result[object[") => {
             Ty::String

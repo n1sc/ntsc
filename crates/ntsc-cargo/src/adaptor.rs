@@ -196,6 +196,8 @@ pub enum ParamKind {
     /// An integer type (`i64`, `usize`, ...) — read as a raw `i64` and
     /// cast to the concrete Rust type.
     Int(String),
+    /// A Unicode scalar value, checked before entering Rust.
+    Char,
     /// `bool` — read as a raw `i64` (nonzero = true).
     Bool,
     /// `f64` / `f32` — read as a raw `f64` (bit-cast of the `i64` arg).
@@ -387,6 +389,9 @@ pub enum RetKind {
     Array(ArrayElemKind),
     /// `Result<(), E>` — throws a generic error on `Err`, returns 0.
     ResultUnit,
+    ResultInt,
+    ResultBool,
+    ResultFloat,
     /// A bridged struct by value (`Regex`, `Self`) — stored in the
     /// shared object space, returned as a handle.
     Object(ObjectType),
@@ -403,6 +408,7 @@ pub enum RetKind {
     ResultObjectTuple(Vec<ObjectType>),
     /// An integer return — raw `i64` (cast from the concrete Rust type).
     Int(String),
+    Char,
     /// `bool` return — raw `i64` (0/1).
     Bool,
     /// `f64` / `f32` return — raw `f64` bit-cast to `i64`.
@@ -478,7 +484,14 @@ pub fn emit_adaptor_from_source(
     // yet a crate version's source is immutable. When every input that shapes
     // the generated adaptor is unchanged since the last emit, reuse the files
     // already on disk and skip the scan entirely.
-    let fingerprint = emit_fingerprint(name, version, requested_features, dep_src, project_dir);
+    let fingerprint = emit_fingerprint(
+        name,
+        version,
+        requested_features,
+        dep_src,
+        project_dir,
+        dep_src == cache.crate_src_path(name, version),
+    );
     let stamp = dir.join(".emit-stamp");
     if adaptor_up_to_date(&dir, name, &stamp, &fingerprint) {
         return Ok(dir);
@@ -544,7 +557,7 @@ pub fn emit_adaptor_from_source(
 /// output changes in a way that `API_METADATA_SCHEMA_VERSION` does not already
 /// capture — new marshalling rules, bridge templates, or type-tag encodings —
 /// so adaptors cached by the previous generator are re-emitted.
-pub const ADAPTOR_EMIT_REVISION: u32 = 7;
+pub const ADAPTOR_EMIT_REVISION: u32 = 8;
 
 /// FNV-1a fingerprint of every input that shapes a generated adaptor: the
 /// crate's identity and resolved features, a digest of its source tree (so an
@@ -558,6 +571,7 @@ fn emit_fingerprint(
     requested_features: Option<&std::collections::HashSet<String>>,
     dep_src: &Path,
     project_dir: &Path,
+    registry_copy: bool,
 ) -> String {
     let mut features: Vec<&str> = requested_features
         .map(|set| set.iter().map(String::as_str).collect())
@@ -572,14 +586,14 @@ fn emit_fingerprint(
         &mut hash,
         format!("{API_METADATA_SCHEMA_VERSION}-{ADAPTOR_EMIT_REVISION}").as_bytes(),
     );
-    source_tree_digest(dep_src, &mut hash);
+    source_tree_digest(dep_src, &mut hash, registry_copy);
     if let Ok(text) = std::fs::read_to_string(dep_src.join("Cargo.toml"))
         && let Ok(manifest) = text.parse::<toml::Table>()
         && let Some(dependencies) = manifest.get("dependencies").and_then(toml::Value::as_table)
     {
         for dependency in dependencies.values() {
             if let Some(path) = dependency.get("path").and_then(toml::Value::as_str) {
-                source_tree_digest(&dep_src.join(path), &mut hash);
+                source_tree_digest(&dep_src.join(path), &mut hash, false);
             }
         }
     }
@@ -607,22 +621,26 @@ fn fnv_feed(hash: &mut u64, bytes: &[u8]) {
 /// An in-place edit to a `path` dependency changes a length or mtime and so
 /// invalidates the fingerprint; an immutable registry copy keeps stable
 /// mtimes, leaving the digest unchanged across rebuilds.
-fn source_tree_digest(root: &Path, hash: &mut u64) {
-    let mut files: Vec<(String, u64, u64)> = Vec::new();
+fn source_tree_digest(root: &Path, hash: &mut u64, registry_copy: bool) {
+    let mut files: Vec<(String, u64, u128)> = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            // Fetch refreshes this eviction marker on every registry-cache hit.
+            if registry_copy && dir == root && entry.file_name() == cache::LAST_USE_MARKER {
+                continue;
+            }
             let path = entry.path();
-            if path.is_dir() {
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if metadata.is_dir() {
                 stack.push(path);
                 continue;
             }
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
             let relative = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
@@ -632,7 +650,7 @@ fn source_tree_digest(root: &Path, hash: &mut u64) {
                 .modified()
                 .ok()
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|age| age.as_secs())
+                .map(|age| age.as_nanos())
                 .unwrap_or(0);
             files.push((relative, metadata.len(), modified));
         }
@@ -1200,6 +1218,7 @@ extern \"C\" {
     fn ntsc_throw(msg: i64) -> i64;
     fn ntsc_exception_pending() -> i8;
     fn ntsc_exception_take_message() -> i64;
+    fn ntsc_async_scalar_pack(value: i64) -> i64;
     fn ntsc_print_f64(val: f64);
     fn ntsc_async_op_new(work: extern \"C\" fn(i64) -> i64, arg: i64) -> i64;
     fn ntsc_worker_will_block();
@@ -1550,9 +1569,9 @@ pub fn ntsc_adaptor_{crate_escaped}_object_release(handle: i64) {{
         } else if func.is_async {
             bridges.push(async_bridge_fn(&ctx, func));
         } else {
-            bridges.push(bridge_fn(&ctx, func));
+            bridges.push(bridge_fn(&ctx, func, &func.name));
             if !func.name.ends_with("_async") {
-                bridges.push(sync_async_bridge_fn(&ctx, func));
+                bridges.push(async_bridge_fn(&ctx, func));
             }
         }
     }
@@ -1615,6 +1634,7 @@ fn callback_param_ty(ctx: &EmitCtx<'_>, kind: &ParamKind, rf: ParamRef) -> Strin
         ParamKind::OptionStrRef => "Option<&str>".to_string(),
         ParamKind::OptionObject(obj) => format!("Option<{}>", object_wrapped_expr(ctx, obj)),
         ParamKind::Int(ty) | ParamKind::Float(ty) => ty.clone(),
+        ParamKind::Char => "char".to_string(),
         ParamKind::Duration => "std::time::Duration".to_string(),
         ParamKind::Bool => "bool".to_string(),
         ParamKind::Object(obj) => object_wrapped_expr(ctx, obj),
@@ -1647,8 +1667,8 @@ fn callback_marshal_arg(ctx: &EmitCtx<'_>, index: usize, kind: &ParamKind, rf: P
         }
         (ParamKind::CowStr, _) => format!("unsafe {{ _ntsc_str_to_handle({arg}.as_ref()) }}"),
         (ParamKind::CowBytes, _) => format!("unsafe {{ _ntsc_bytes_to_handle({arg}.as_ref()) }}"),
-        (ParamKind::Int(_), ParamRef::Owned) => format!("{arg} as i64"),
-        (ParamKind::Int(_), _) => format!("(*{arg}) as i64"),
+        (ParamKind::Int(_) | ParamKind::Char, ParamRef::Owned) => format!("{arg} as i64"),
+        (ParamKind::Int(_) | ParamKind::Char, _) => format!("(*{arg}) as i64"),
         (ParamKind::Bool, ParamRef::Owned) => format!("i64::from({arg})"),
         (ParamKind::Bool, _) => format!("i64::from(*{arg})"),
         (ParamKind::Float(_), ParamRef::Owned) => format!("({arg} as f64).to_bits() as i64"),
@@ -1708,6 +1728,12 @@ fn callback_array_marshal(ctx: &EmitCtx<'_>, source: &str, elem: &ArrayElemKind)
         "{{ let __arr = unsafe {{ ntsc_array_new_typed(8, {source}.len() as i64, {flag}) }}; \
          for __x in {source}.iter() {{ {} }} __arr }}",
         array_push_stmt(ctx, "__arr", "__x", elem)
+    )
+}
+
+fn char_param_conv(arg: &str) -> String {
+    format!(
+        r#"let Some({arg}) = u32::try_from({arg}).ok().and_then(char::from_u32) else {{ return unsafe {{ _ntsc_throw_text("expected a Unicode scalar value") }}; }};"#
     )
 }
 
@@ -1925,9 +1951,28 @@ fn emit_callback_bridges(ctx: &EmitCtx<'_>, callbacks: &[CallbackBridge]) -> Str
 /// the existing marshaling bridge on a worker thread, while the public symbol
 /// returns an `ntsc_async_op` handle consumed by the async state machine.
 fn async_bridge_fn(ctx: &EmitCtx<'_>, func: &Func) -> String {
-    let public = format!("ntsc_adaptor_{}_{}", ctx.crate_escaped, func.name);
-    let sync = format!("{public}_sync");
-    let core = bridge_fn(ctx, func).replace(&public, &sync);
+    let bridge = format!("ntsc_adaptor_{}_{}", ctx.crate_escaped, func.name);
+    let (public, sync, core) = if func.is_async {
+        let sync = format!("{bridge}_sync");
+        let core = bridge_fn(ctx, func, &format!("{}_sync", func.name));
+        (bridge, sync, core)
+    } else {
+        (format!("{bridge}_async"), bridge, String::new())
+    };
+    let finish = match func.ret {
+        RetKind::ResultInt | RetKind::ResultBool | RetKind::ResultFloat => {
+            "unsafe { ntsc_async_scalar_pack(result) }"
+        }
+        _ => {
+            r#"unsafe {
+        if ntsc_exception_pending() != 0 {
+            let message = ntsc_exception_take_message();
+            if message != 0 { return -message; }
+        }
+    }
+    result"#
+        }
+    };
     let args = (0..func.params.len())
         .map(|i| format!("a{i}: i64"))
         .collect::<Vec<_>>()
@@ -1958,19 +2003,7 @@ pub extern "C" fn {public}_work(id: i64) -> i64 {{
         Ok(value) => value,
         Err(payload) => unsafe {{ _ntsc_panic_to_handle(payload) }},
     }};
-    unsafe {{
-        // A throw inside the sync bridge parks its message in this
-        // worker's pending-exception slot, which nothing checks; carry it
-        // to the awaiting goroutine as a negated handle so the op result
-        // re-raises it there.
-        if ntsc_exception_pending() != 0 {{
-            let message = ntsc_exception_take_message();
-            if message != 0 {{
-                return -message;
-            }}
-        }}
-    }}
-    result
+    {finish}
 }}
 
 #[allow(unsafe_code)]
@@ -1982,64 +2015,6 @@ pub extern "C" fn {public}({args}) -> i64 {{
     )
 }
 
-/// Emit an offloaded alias for a synchronous Rust function. The dependency
-/// call still uses the normal bridge, but it runs on the runtime's blocking
-/// pool so an NTSC `async fun` can await it without pinning a scheduler
-/// worker. The alias is named `<function>_async` and is advertised as
-/// asynchronous in the export manifest.
-fn sync_async_bridge_fn(ctx: &EmitCtx<'_>, func: &Func) -> String {
-    let public = format!("ntsc_adaptor_{}_{}_async", ctx.crate_escaped, func.name);
-    let sync = format!("{public}_sync");
-    let original = bridge_fn(ctx, func);
-    let original_public = format!("ntsc_adaptor_{}_{}", ctx.crate_escaped, func.name);
-    let core = original.replace(&original_public, &sync);
-    let args = (0..func.params.len())
-        .map(|i| format!("a{i}: i64"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let take = (0..func.params.len())
-        .map(|i| format!("a{i}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let unpack = (0..func.params.len())
-        .map(|i| format!("let a{i} = args.get({i}).copied().unwrap_or(0);"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!(
-        r#"{core}
-
-#[allow(unsafe_code)]
-#[unsafe(no_mangle)]
-pub extern "C" fn {public}_work(id: i64) -> i64 {{
-    let args = _ntsc_async_args_take(id);
-    {unpack}
-    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{
-        {sync}({take})
-    }})) {{
-        Ok(value) => value,
-        Err(payload) => unsafe {{ _ntsc_panic_to_handle(payload) }},
-    }};
-    unsafe {{
-        if ntsc_exception_pending() != 0 {{
-            let message = ntsc_exception_take_message();
-            if message != 0 {{
-                return -message;
-            }}
-        }}
-    }}
-    result
-}}
-
-#[allow(unsafe_code)]
-#[unsafe(no_mangle)]
-pub extern "C" fn {public}({args}) -> i64 {{
-    let id = _ntsc_async_args_put(vec![{take}]);
-    unsafe {{ ntsc_async_op_new({public}_work, id) }}
-}}"#
-    )
-}
-
-/// Whether a function's signature involves bridged-struct handles.
 fn uses_objects(func: &Func) -> bool {
     matches!(
         func.ret,
@@ -2062,7 +2037,7 @@ fn object_arg_expr(index: usize, ref_kind: ParamRef) -> String {
 }
 
 /// One bridge function: `ntsc_adaptor_{crate}_{fn}(i64...) -> i64`.
-fn bridge_fn(ctx: &EmitCtx<'_>, func: &Func) -> String {
+fn bridge_fn(ctx: &EmitCtx<'_>, func: &Func, name: &str) -> String {
     // A trait-impl method is invoked through method syntax on its
     // receiver (`a0_obj.name(args)`); everything else through the crate
     // path (`crate::Type::name(args)`).
@@ -2196,6 +2171,7 @@ fn bridge_fn(ctx: &EmitCtx<'_>, func: &Func) -> String {
                     "let {an}: Option<{wrapped}> = if {an} == 0 {{ None }} else {{ match unsafe {{ _ntsc_shared_take({an}, \"{tag}\") }} {{ Some(v) => Some(v), None => return unsafe {{ _ntsc_shared_mismatch({an}, \"{tag}\", \"{qualified}\") }}, }} }};"
                 ));
             }
+            ParamKind::Char => arg_setup.push(char_param_conv(&an)),
             ParamKind::Int(rust_ty) => {
                 arg_setup.push(format!("let {an}: {rust_ty} = {an} as {rust_ty};"))
             }
@@ -2379,8 +2355,8 @@ fn bridge_fn(ctx: &EmitCtx<'_>, func: &Func) -> String {
     );
 
     format!(
-        "#[allow(unsafe_code)]\n#[unsafe(no_mangle)]\npub fn ntsc_adaptor_{}_{}({args}) -> i64 {{\n{body}\n}}",
-        ctx.crate_escaped, func.name
+        "#[allow(unsafe_code)]\n#[unsafe(no_mangle)]\npub fn ntsc_adaptor_{}_{name}({args}) -> i64 {{\n{body}\n}}",
+        ctx.crate_escaped
     )
 }
 
@@ -2480,6 +2456,14 @@ fn marshal_ret(ctx: &EmitCtx<'_>, ret: &RetKind, func_name: &str) -> String {
             array_ret_build(ctx, "__v", elem),
             result_err_throw(func_name, debug_err)
         ),
+        RetKind::ResultInt | RetKind::ResultBool | RetKind::ResultFloat => {
+            let success = match ret {
+                RetKind::ResultFloat => "(v as f64).to_bits() as i64",
+                RetKind::ResultBool => "i64::from(v)",
+                _ => r#"match i64::try_from(v) { Ok(i) => i, Err(_) => unsafe { _ntsc_throw_text("Rust integer result exceeds Neutron int range") } }"#,
+            };
+            format!("match result {{ Ok(v) => {success}, Err(__e) => {} }}", result_err_throw(func_name, debug_err))
+        }
         RetKind::ResultUnit => format!(
             "match result {{\
              Ok(()) => 0,\
@@ -2510,7 +2494,7 @@ fn marshal_ret(ctx: &EmitCtx<'_>, ret: &RetKind, func_name: &str) -> String {
                 result_err_throw(func_name, debug_err)
             )
         }
-        RetKind::Int(_) => "result as i64".to_string(),
+        RetKind::Int(_) | RetKind::Char => "result as i64".to_string(),
         RetKind::Bool => "(i64::from(result))".to_string(),
         RetKind::Float(_) => "(result as f64).to_bits() as i64".to_string(),
         RetKind::Unit => "0".to_string(),
@@ -2538,6 +2522,7 @@ fn field_setter_bridge_fn(ctx: &EmitCtx<'_>, func: &Func) -> String {
         Some(ParamKind::Bytes) => "let a1 = unsafe { _ntsc_handle_to_bytes(a1) };".to_string(),
         Some(ParamKind::FixedBytes(len)) => fixed_bytes_param_conv(1, *len, ParamRef::Owned),
         Some(ParamKind::CowBytes) => "let a1 = std::borrow::Cow::Owned(unsafe { _ntsc_handle_to_bytes(a1) });".to_string(),
+        Some(ParamKind::Char) => char_param_conv("a1"),
         Some(ParamKind::Int(rust_ty)) => format!("let a1: {rust_ty} = a1 as {rust_ty};"),
         Some(ParamKind::Bool) => "let a1 = a1 != 0;".to_string(),
         Some(ParamKind::Float(rust_ty)) => {
@@ -2797,7 +2782,7 @@ pub(crate) fn param_type_name(kind: &ParamKind) -> String {
         ParamKind::OptionStr => "option[string]".into(),
         ParamKind::OptionStrRef => "option[string]".into(),
         ParamKind::OptionObject(obj) => format!("option[object[{}]]", obj.path),
-        ParamKind::Int(_) => "int".into(),
+        ParamKind::Int(_) | ParamKind::Char => "int".into(),
         ParamKind::Bool => "bool".into(),
         ParamKind::Float(_) => "float".into(),
         ParamKind::Duration => "int".into(),
@@ -2896,11 +2881,14 @@ pub(crate) fn ret_type_name(kind: &RetKind) -> String {
         RetKind::ResultArray(elem) => format!("result[array[{}]]", array_elem_label(elem)),
         RetKind::ResultObjectTuple(_) => "result[array[object]]".into(),
         RetKind::ResultUnit => "result[void]".into(),
+        RetKind::ResultInt => "result[int]".into(),
+        RetKind::ResultBool => "result[bool]".into(),
+        RetKind::ResultFloat => "result[float]".into(),
         RetKind::Array(elem) => format!("array[{}]", array_elem_label(elem)),
         RetKind::Object(obj) => format!("object[{}]", obj.path),
         RetKind::ObjectClone(obj) | RetKind::SelfRef(obj) => format!("object[{}]", obj.path),
         RetKind::ResultObject(obj) => format!("result[object[{}]]", obj.path),
-        RetKind::Int(_) => "int".into(),
+        RetKind::Int(_) | RetKind::Char => "int".into(),
         RetKind::Bool => "bool".into(),
         RetKind::Float(_) => "float".into(),
         RetKind::Unit => "void".into(),
@@ -3624,10 +3612,11 @@ pub fn discover_public_api_with_features(
             });
     }
     let impl_edges = collect_impl_edges(&collector.impls, &collector.index, &mut exports_memo);
-    for (module_path, fn_item) in std::mem::take(&mut collector.free_fns) {
-        if !matches!(fn_item.vis, syn::Visibility::Public(_)) {
-            continue;
-        }
+    // Adjacent functions in the same module see the same imports. Keep one
+    // scoped table without retaining a crate-sized copy for every module.
+    let mut last_module = None;
+    let mut scoped_known_types = HashMap::new();
+    for (module_path, mut fn_item) in std::mem::take(&mut collector.free_fns) {
         let module_public = collector
             .index
             .public_chain
@@ -3635,7 +3624,6 @@ pub fn discover_public_api_with_features(
             .copied()
             .unwrap_or(false);
         let fn_name = fn_item.sig.ident.to_string();
-        let expanded_fn_item = expand_fn_aliases(&fn_item, &module_path, &collector.index);
         // A function in a private module may still be callable when the
         // crate `pub use`s it at a public module (e.g. base64 re-exports
         // `encode::encode`, `decode::decode` from private modules).
@@ -3644,32 +3632,39 @@ pub fn discover_public_api_with_features(
         } else {
             root_function_path(&module_path, &fn_name, &collector.index)
         };
-        let mut scoped_known_types = known_types.clone();
-        for (scope, name) in collector.index.imports.keys() {
-            if scope == &module_path {
-                match resolve_type_in_module(
-                    &module_path,
-                    name,
-                    &collector.index,
-                    &mut exports_memo,
-                ) {
-                    ScopeResolution::Path(path) => {
-                        scoped_known_types.insert(name.clone(), path);
-                    }
-                    _ => {
-                        scoped_known_types.remove(name);
+        if !module_public && root_path.is_none() {
+            continue;
+        }
+        expand_signature_aliases(&mut fn_item.sig, &module_path, &collector.index);
+        if last_module.as_ref() != Some(&module_path) {
+            last_module = Some(module_path.clone());
+            scoped_known_types.clone_from(&known_types);
+            for (scope, name) in collector.index.imports.keys() {
+                if scope == &module_path {
+                    match resolve_type_in_module(
+                        &module_path,
+                        name,
+                        &collector.index,
+                        &mut exports_memo,
+                    ) {
+                        ScopeResolution::Path(path) => {
+                            scoped_known_types.insert(name.clone(), path);
+                        }
+                        _ => {
+                            scoped_known_types.remove(name);
+                        }
                     }
                 }
             }
         }
         // A bare parameter type shadowed by a foreign import
         // (`use reqwest::Client`) has a type outside the crate entirely.
-        let foreign_param = expanded_fn_item.sig.inputs.iter().any(|input| {
+        let foreign_param = fn_item.sig.inputs.iter().any(|input| {
             matches!(input, syn::FnArg::Typed(typed)
                 if foreign_shadowed(&module_path, &typed.ty, &collector.index))
         });
         match classify_fn(
-            &expanded_fn_item,
+            &fn_item,
             &module_path,
             collector
                 .module_features
@@ -3679,7 +3674,7 @@ pub fn discover_public_api_with_features(
             &collector.clone_types,
             &collector.index,
         ) {
-            Some(mut func) if (module_public || root_path.is_some()) && !foreign_param => {
+            Some(mut func) if !foreign_param => {
                 // Rewrite the call path to the public re-export position so
                 // the bridge names a reachable path, under the name the
                 // re-export gives it.
@@ -3694,13 +3689,13 @@ pub fn discover_public_api_with_features(
                 }
                 collector.functions.push(func);
             }
-            _ if module_public || root_path.is_some() => {
+            _ => {
                 let path = if module_path.is_empty() {
                     fn_name.clone()
                 } else {
                     format!("{}::{fn_name}", module_path.join("::"))
                 };
-                let reason = if expanded_fn_item.sig.unsafety.is_some() {
+                let reason = if fn_item.sig.unsafety.is_some() {
                     "unsafe function is excluded from the safe bridge ABI"
                 } else {
                     "public signature is outside the typed bridge ABI"
@@ -3710,14 +3705,9 @@ pub fn discover_public_api_with_features(
                     path,
                     status: crate::metadata::ApiStatus::Unsupported,
                     reason: reason.into(),
-                    signature: render_sig(&expanded_fn_item.sig),
+                    signature: render_sig(&fn_item.sig),
                 });
             }
-            // A `pub fn` inside a private module is not part of the crate's
-            // public API unless a root re-export reaches it. Do not turn
-            // implementation helpers (serde hooks, parser internals, etc.)
-            // into user-visible unsupported diagnostics.
-            _ => {}
         }
     }
     for (module_path, foreign_item) in std::mem::take(&mut collector.foreign_functions) {
@@ -3762,17 +3752,23 @@ pub fn discover_public_api_with_features(
     // are ambiguous at method-call sites; counted once up front so every
     // impl block sees the same totals.
     let trait_method_counts = count_trait_impl_methods(&collector.impls);
-    for (module_path, impl_item) in std::mem::take(&mut collector.impls) {
+    for (module_path, mut impl_item) in std::mem::take(&mut collector.impls) {
         // The impl's methods bridge whenever the type itself is nameable
         // from the crate root — including through a `pub use` re-export
         // out of a private module (`builder::CreateMessage`). An
         // unreachable type fails `root_type_path` inside `classify_impl`
         // and yields nothing, so no separate module-visibility check is
         // needed here.
-        let expanded_impl_item = expand_impl_aliases(&impl_item, &module_path, &collector.index);
+        if impl_item.generics.params.is_empty() {
+            for item in &mut impl_item.items {
+                if let syn::ImplItem::Fn(method) = item {
+                    expand_signature_aliases(&mut method.sig, &module_path, &collector.index);
+                }
+            }
+        }
         let functions = collector.functions;
         let (mut classified, mut impl_unsupported) = classify_impl(
-            &expanded_impl_item,
+            &impl_item,
             &module_path,
             ImplClassifyCtx {
                 index: &collector.index,
@@ -3986,6 +3982,7 @@ pub fn discover_public_api_with_features(
                     }
                     RetKind::OptionObject(obj.clone())
                 }
+                ParamKind::Char => RetKind::Char,
                 ParamKind::Int(ty) => RetKind::Int(ty.clone()),
                 ParamKind::Bool => RetKind::Bool,
                 ParamKind::Float(ty) => RetKind::Float(ty.clone()),
@@ -5151,7 +5148,7 @@ impl FnCollector {
         // Only an active recursion cycle should suppress a visit.
         visited.insert(canonical.clone());
         self.walk_items(
-            &file.items,
+            file.items,
             module_dir,
             path.parent().unwrap_or(module_dir),
             visited,
@@ -5161,7 +5158,7 @@ impl FnCollector {
 
     fn walk_items(
         &mut self,
-        items: &[syn::Item],
+        items: Vec<syn::Item>,
         module_dir: &Path,
         path_dir: &Path,
         visited: &mut std::collections::HashSet<PathBuf>,
@@ -5175,8 +5172,8 @@ impl FnCollector {
             .copied()
             .unwrap_or(false);
         let module_path = self.module_path.clone();
-        for item in items.iter() {
-            let attrs: &[syn::Attribute] = match item {
+        for item in items {
+            let attrs: &[syn::Attribute] = match &item {
                 syn::Item::Struct(item) => &item.attrs,
                 syn::Item::Enum(item) => &item.attrs,
                 syn::Item::Trait(item) => &item.attrs,
@@ -5189,24 +5186,23 @@ impl FnCollector {
                 continue;
             }
             match item {
-                syn::Item::Fn(fn_item) => {
+                syn::Item::Fn(mut fn_item) => {
                     // Deferred like impl blocks: struct/enum-typed params
                     // need the type index, which is complete only after
                     // the whole walk.
-                    self.free_fns.push((module_path.clone(), fn_item.clone()));
+                    if matches!(fn_item.vis, syn::Visibility::Public(_)) {
+                        fn_item.block.stmts.clear();
+                        self.free_fns.push((module_path.clone(), fn_item));
+                    }
                 }
                 syn::Item::ForeignMod(foreign_mod) => {
-                    for foreign_item in &foreign_mod.items {
+                    for foreign_item in foreign_mod.items {
                         if let syn::ForeignItem::Fn(function) = foreign_item {
-                            self.foreign_functions
-                                .push((module_path.clone(), function.clone()));
+                            self.foreign_functions.push((module_path.clone(), function));
                         }
                     }
                 }
-                syn::Item::Impl(impl_item) => {
-                    if is_cfg_enabled(&impl_item.attrs, &self.features) {
-                        self.impls.push((module_path.clone(), impl_item.clone()));
-                    }
+                syn::Item::Impl(mut impl_item) => {
                     // A manual `impl Clone for X` makes object-typed field
                     // getters of X bridgeable (they clone the value).
                     if impl_item.generics.params.is_empty()
@@ -5223,6 +5219,14 @@ impl FnCollector {
                         self.clone_types
                             .insert(self_ty.path.segments[0].ident.to_string());
                     }
+                    if is_cfg_enabled(&impl_item.attrs, &self.features) {
+                        for item in &mut impl_item.items {
+                            if let syn::ImplItem::Fn(method) = item {
+                                method.block.stmts.clear();
+                            }
+                        }
+                        self.impls.push((module_path.clone(), impl_item));
+                    }
                 }
                 syn::Item::Trait(trait_item) => {
                     if matches!(trait_item.vis, syn::Visibility::Public(_)) {
@@ -5236,8 +5240,7 @@ impl FnCollector {
                         // Deferred so a callback bound can later generate
                         // an impl of this trait (see
                         // `emit_callback_bridges`).
-                        self.trait_defs
-                            .push((module_path.clone(), trait_item.clone()));
+                        self.trait_defs.push((module_path.clone(), trait_item));
                     }
                 }
                 syn::Item::Struct(struct_item) => {
@@ -5452,7 +5455,7 @@ impl FnCollector {
                         &mut self.index.glob_imports,
                     );
                 }
-                syn::Item::Mod(module) => {
+                syn::Item::Mod(mut module) => {
                     // cfg-gated modules absent from the build (e.g.
                     // `#[cfg(test)]`) are not compiled into the adaptor's
                     // dependency build, so their functions do not exist to
@@ -5471,9 +5474,9 @@ impl FnCollector {
                         }
                         path
                     };
-                    match &module.content {
+                    match module.content.take() {
                         Some((_, inner)) => {
-                            let child_dir = module_path_override(module, &self.features)
+                            let child_dir = module_path_override(&module, &self.features)
                                 .map_or_else(
                                     || module_dir.join(module.ident.to_string()),
                                     |path| path_dir.join(path),
@@ -5484,7 +5487,7 @@ impl FnCollector {
                         }
                         None => {
                             if let Some((mod_path, child_dir)) =
-                                resolve_outer_mod(module, module_dir, path_dir, &self.features)
+                                resolve_outer_mod(&module, module_dir, path_dir, &self.features)
                             {
                                 let parent = std::mem::replace(&mut self.module_path, child_path);
                                 self.walk_file(&mod_path, &child_dir, visited);
@@ -5554,7 +5557,7 @@ impl FnCollector {
                     // `if_hyper! { mod async_impl; ... }`).
                     if macro_item.mac.path.is_ident("macro_rules") {
                         if let Some(name) = &macro_item.ident
-                            && let Some(expansion) = item_macro_expansion(macro_item)
+                            && let Some(expansion) = item_macro_expansion(&macro_item)
                         {
                             self.item_macros
                                 .insert((module_path.clone(), name.to_string()), expansion);
@@ -5574,7 +5577,7 @@ impl FnCollector {
                                 if macro_item.mac.tokens.is_empty() =>
                             {
                                 namespace_items(&mut items, &self.crate_namespace);
-                                self.walk_items(&items, module_dir, path_dir, visited);
+                                self.walk_items(items, module_dir, path_dir, visited);
                             }
                             ItemMacroExpansion::Passthrough {
                                 attributes,
@@ -5589,12 +5592,12 @@ impl FnCollector {
                                             .all(|attr| eval_cfg(&attr.meta, &self.features)))
                                 {
                                     namespace_items(&mut expanded.items, &self.crate_namespace);
-                                    self.walk_items(&expanded.items, module_dir, path_dir, visited);
+                                    self.walk_items(expanded.items, module_dir, path_dir, visited);
                                 }
                             }
                             _ => {}
                         }
-                    } else if let Some(flag_type) = parse_bitflags_type(macro_item, &self.features)
+                    } else if let Some(flag_type) = parse_bitflags_type(&macro_item, &self.features)
                     {
                         // Each flag is an associated const on the generated
                         // struct (e.g. `GatewayIntents::GUILD_CREATE`),
@@ -5616,7 +5619,7 @@ impl FnCollector {
                         self.clone_types.insert(flag_type.name.clone());
                         self.bitflags_types
                             .push((module_path.clone(), flag_type.name));
-                    } else if let Some(names) = parse_id_newtype_names(macro_item) {
+                    } else if let Some(names) = parse_id_newtype_names(&macro_item) {
                         // `id_u64! { ChannelId: "..."; ... }` generates one
                         // public newtype per name with `new(u64)`/`get()`.
                         for name in &names {
@@ -7891,48 +7894,17 @@ fn expand_type_aliases(ty: &syn::Type, module_path: &[String], index: &CrateInde
     expand(ty, module_path, index, 0)
 }
 
-fn expand_fn_aliases(
-    fn_item: &syn::ItemFn,
-    module_path: &[String],
-    index: &CrateIndex,
-) -> syn::ItemFn {
-    let mut expanded = fn_item.clone();
-    for input in &mut expanded.sig.inputs {
+fn expand_signature_aliases(sig: &mut syn::Signature, module_path: &[String], index: &CrateIndex) {
+    for input in &mut sig.inputs {
         if let syn::FnArg::Typed(typed) = input {
-            let expanded_ty = expand_type_aliases(&typed.ty, module_path, index);
-            let qualified_ty = qualify_foreign_ty(&expanded_ty, module_path, index);
-            *typed.ty = qualified_ty;
+            let expanded = expand_type_aliases(&typed.ty, module_path, index);
+            *typed.ty = qualify_foreign_ty(&expanded, module_path, index);
         }
     }
-    if let syn::ReturnType::Type(_, ty) = &mut expanded.sig.output {
-        let expanded_ty = expand_type_aliases(ty, module_path, index);
-        **ty = qualify_foreign_ty(&expanded_ty, module_path, index);
+    if let syn::ReturnType::Type(_, ty) = &mut sig.output {
+        let expanded = expand_type_aliases(ty, module_path, index);
+        **ty = qualify_foreign_ty(&expanded, module_path, index);
     }
-    expanded
-}
-
-fn expand_impl_aliases(
-    impl_item: &syn::ItemImpl,
-    module_path: &[String],
-    index: &CrateIndex,
-) -> syn::ItemImpl {
-    let mut expanded = impl_item.clone();
-    for item in &mut expanded.items {
-        if let syn::ImplItem::Fn(function) = item {
-            for input in &mut function.sig.inputs {
-                if let syn::FnArg::Typed(typed) = input {
-                    let expanded_ty = expand_type_aliases(&typed.ty, module_path, index);
-                    let qualified_ty = qualify_foreign_ty(&expanded_ty, module_path, index);
-                    *typed.ty = qualified_ty;
-                }
-            }
-            if let syn::ReturnType::Type(_, ty) = &mut function.sig.output {
-                let expanded_ty = expand_type_aliases(ty, module_path, index);
-                **ty = qualify_foreign_ty(&expanded_ty, module_path, index);
-            }
-        }
-    }
-    expanded
 }
 
 /// The bridgeable receiver kind of one method receiver, or `None` for
@@ -8553,6 +8525,12 @@ fn classify_param_with_ref(
             return None;
         }
         let kind = classify_param_kind(&reference.elem, concretized, known_types, index)?;
+        if kind == ParamKind::Char
+            && (reference.mutability.is_some()
+                || matches!(*reference.elem, syn::Type::Reference(_)))
+        {
+            return None;
+        }
         let ref_kind = if reference.mutability.is_some() {
             ParamRef::MutRef
         } else {
@@ -8680,6 +8658,7 @@ fn classify_param_kind(
                 return Some(kind.clone());
             }
             match ident.as_str() {
+                "char" => Some(ParamKind::Char),
                 "String" | "str" => Some(ParamKind::Str),
                 "bool" => Some(ParamKind::Bool),
                 "f32" | "f64" => Some(ParamKind::Float(ident)),
@@ -8845,6 +8824,9 @@ fn classify_ret_type(
                     }
                     None
                 }
+                Some(
+                    RetKind::ResultInt | RetKind::ResultBool | RetKind::ResultFloat | RetKind::Char,
+                ) => None,
                 Some(RetKind::Array(ArrayElemKind::Object(_)))
                 | Some(RetKind::OptionArray(ArrayElemKind::Object(_)))
                 | Some(RetKind::ResultArray(ArrayElemKind::Object(_))) => None,
@@ -8929,6 +8911,7 @@ fn classify_ret_type(
                 };
             }
             match ident.as_str() {
+                "char" => Some(RetKind::Char),
                 "String" | "str" => Some(RetKind::Str),
                 // A path return renders to a string handle (`dotenv() ->
                 // Result<PathBuf>`); string-like results lose nothing.
@@ -8971,6 +8954,14 @@ fn classify_ret_type(
                             })
                             .collect::<Option<Vec<_>>>()?;
                         return Some(RetKind::ResultObjectTuple(objects));
+                    }
+                    if ident == "Result" && matches!(inner, syn::Type::Path(_)) {
+                        match classify_param_kind(inner, concretized, known_types, index) {
+                            Some(ParamKind::Int(_)) => return Some(RetKind::ResultInt),
+                            Some(ParamKind::Bool) => return Some(RetKind::ResultBool),
+                            Some(ParamKind::Float(_)) => return Some(RetKind::ResultFloat),
+                            _ => {}
+                        }
                     }
                     // `Result<(), E>`: the unit success carries no value.
                     if ident == "Result"
@@ -9799,11 +9790,11 @@ mod tests {
         )
         .unwrap();
         fs::write(adaptor.join("src/lib.rs"), emit_lib("facade", &discovered)).unwrap();
-        let fingerprint = emit_fingerprint("facade", "0.1.0", None, &source, &dir.0);
+        let fingerprint = emit_fingerprint("facade", "0.1.0", None, &source, &dir.0, false);
         fs::write(core.join("src/changed.rs"), "pub fn added() -> u64 { 1 }").unwrap();
         assert_ne!(
             fingerprint,
-            emit_fingerprint("facade", "0.1.0", None, &source, &dir.0)
+            emit_fingerprint("facade", "0.1.0", None, &source, &dir.0, false)
         );
         let output = std::process::Command::new("cargo")
             .args(["check", "--offline", "--manifest-path"])
@@ -9992,7 +9983,7 @@ mod tests {
         let project = tmp.0.join("proj");
         fs::create_dir_all(&project).unwrap();
 
-        let base = || emit_fingerprint("serenity", "0.12.5", None, &src, &project);
+        let base = || emit_fingerprint("serenity", "0.12.5", None, &src, &project, false);
         let before = base();
         // Deterministic for unchanged inputs.
         assert_eq!(base(), before);
@@ -10000,17 +9991,17 @@ mod tests {
         // Crate identity changes reshape the output.
         assert_ne!(
             before,
-            emit_fingerprint("serenity", "0.12.6", None, &src, &project)
+            emit_fingerprint("serenity", "0.12.6", None, &src, &project, false)
         );
         assert_ne!(
             before,
-            emit_fingerprint("gateway", "0.12.5", None, &src, &project)
+            emit_fingerprint("gateway", "0.12.5", None, &src, &project, false)
         );
         // An enabled feature adds bridges.
         let features = std::collections::HashSet::from(["voice".to_string()]);
         assert_ne!(
             before,
-            emit_fingerprint("serenity", "0.12.5", Some(&features), &src, &project)
+            emit_fingerprint("serenity", "0.12.5", Some(&features), &src, &project, false)
         );
         // An edited source tree (a `path` dependency change) must re-emit.
         fs::write(
@@ -10022,6 +10013,48 @@ mod tests {
         // A new source file likewise changes the digest.
         fs::write(src.join("src").join("extra.rs"), "pub struct Added;\n").unwrap();
         assert_ne!(before, base());
+    }
+
+    #[test]
+    fn cache_eviction_marker_does_not_invalidate_generated_adaptors() {
+        let dir = TempDir::new("registry_freshness");
+        let cache = CacheRoot::at(dir.0.join("cache"));
+        let src = cache.crate_src_path("demo", "1.0.0");
+        fs::create_dir_all(src.join("src")).unwrap();
+        let source = src.join("src/lib.rs");
+        fs::write(&source, "pub fn first() {}").unwrap();
+        let emit = || emit_adaptor(&cache, &dir.0, "demo", "1.0.0", &dir.0, None, None).unwrap();
+        let out = emit();
+        let stamp = out.join(".emit-stamp");
+        let manifest = out.join("demo.export.json");
+        let before = fs::read_to_string(&stamp).unwrap();
+        let marker = src.join(cache::LAST_USE_MARKER);
+        let fingerprint = || emit_fingerprint("demo", "1.0.0", None, &src, &dir.0, true);
+        fs::write(&marker, "a deliberately different marker").unwrap();
+        assert_eq!(fingerprint(), before);
+        // The production path refreshes the marker before checking the stamp.
+        fs::File::options()
+            .write(true)
+            .open(&stamp)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        emit();
+        assert_eq!(
+            fs::metadata(&stamp).unwrap().modified().unwrap(),
+            std::time::UNIX_EPOCH
+        );
+        // Same length; changing the source must still replace the cached API.
+        fs::write(&source, "pub fn other() {}").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        emit();
+        assert_ne!(fs::read_to_string(stamp).unwrap(), before);
+        assert!(fs::read_to_string(manifest).unwrap().contains("other"));
     }
 
     #[test]

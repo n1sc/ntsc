@@ -136,6 +136,7 @@ representations for option types.
 | `i64`, `isize`, `u32`, … | `int` | |
 | `f64`, `f32` | `float` | A `float` reaching an `int` slot is converted (saturating, NaN → 0). |
 | `bool` | `bool` | |
+| `char` | `int` | A Unicode scalar value. Invalid code points raise a catchable exception before the Rust call. |
 | `String`, `&str` | `string` | |
 | `Cow<str>` | `string` | The generated bridge reconstructs owned `Cow` storage. |
 | `Vec<u8>`, `&[u8]` | `string` (bytes) | |
@@ -144,7 +145,7 @@ representations for option types.
 | `Vec<T>`, `&[T]` for scalar `T` | `array[T]` | |
 | `Option<T>` for scalar `T` | `option[T]` | A cell handle, not the scalar itself. |
 | Supported `Option<String>` / `Option<Struct>` | nullable string / object handle | `None` is `0`; see the traps. |
-| `Result<T, E>` | the success value | `Err` raises a catchable exception. |
+| `Result<T, E>` | the success value | Includes integer, boolean, and floating-point payloads in direct and awaited calls. An integer outside the Neutron `int` range or a Rust `Err` raises a catchable exception. |
 | `Option<Vec<T>>` | `array[T]` | `None` is the null handle. |
 | A supported owned struct | `object[T]` | Moves into the object registry; borrowed returns and field getters may require `Clone`. |
 | `&T` / `&mut T` | borrowed | A `&mut` parameter is a mutable borrow for the call. |

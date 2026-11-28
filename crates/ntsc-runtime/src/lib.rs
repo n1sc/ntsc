@@ -1064,6 +1064,28 @@ pub extern "C" fn ntsc_async_op_result(id: i64) -> i64 {
     result
 }
 
+/// Store every scalar bit pattern (including negative floats and integers)
+/// in an owned result handle. A cancelled worker drops the outcome normally.
+#[unsafe(no_mangle)]
+pub extern "C" fn ntsc_async_scalar_pack(value: i64) -> i64 {
+    let message = ntsc_exception_take_message();
+    let outcome = match registry::take_string(message) {
+        Some(message) => Err(message),
+        None => Ok(value),
+    };
+    registry::put_opaque(outcome)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ntsc_async_scalar_result(id: i64) -> i64 {
+    let handle = registry::async_op_result(id);
+    match registry::take_opaque::<Result<i64, String>>(handle) {
+        Some(Ok(value)) => value,
+        Some(Err(message)) => ntsc_throw(registry::put_string(message)),
+        None => NULL,
+    }
+}
+
 /// Drop an offloaded-blocking future handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn ntsc_async_op_drop(id: i64) {

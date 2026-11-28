@@ -194,6 +194,7 @@ pub(crate) fn declare_runtime_functions(
         i64_ty
     );
     declare!("ntsc_async_op_poll", i8_ty, i64_ty);
+    declare!("ntsc_async_scalar_result", i64_ty, i64_ty);
     declare!("ntsc_async_op_result", i64_ty, i64_ty);
     declare!("ntsc_async_op_drop", void_ty, i64_ty);
 

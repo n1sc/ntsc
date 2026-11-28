@@ -925,8 +925,8 @@ pub(crate) fn await_callee_info(
                 && super::rust_async(crate_name.as_str(), property.lexeme()) =>
         {
             let ret_ty = match super::rust_return_label(&crate_name, property.lexeme()).as_deref() {
-                Some("bool") => Ty::Bool,
-                Some("float") => Ty::Float,
+                Some("bool" | "result[bool]") => Ty::Bool,
+                Some("float" | "result[float]") => Ty::Float,
                 Some("void") | Some("result[void]") => Ty::Void,
                 Some("int") | Some("result[int]") => Ty::Int,
                 Some("string") | Some("result[string]") => Ty::String,
@@ -1965,26 +1965,28 @@ pub(crate) fn emit_await_resume<'ctx>(
     // bridge's marshaled result, then drop the completed op. The result
     // is a string handle, an int, or an object handle per the bridge's
     // return label.
-    if info.child_name.starts_with("rust.") {
+    if let Some(bridge) = info.child_name.strip_prefix("rust.") {
         let child_slot = fn_ctx.future_field(layout.sub_field_base + await_idx as u32)?;
         let handle = fn_ctx
             .builder
             .build_load(fn_ctx.context.i64_type(), child_slot, "rust_handle")?
             .into_int_value();
+        let label = bridge
+            .split_once('.')
+            .and_then(|(krate, name)| super::rust_return_label(krate, name));
+        let reader = match label.as_deref() {
+            Some("result[int]" | "result[bool]" | "result[float]") => "ntsc_async_scalar_result",
+            _ => "ntsc_async_op_result",
+        };
         let result_fn = fn_ctx
             .module
-            .get_function("ntsc_async_op_result")
-            .ok_or_else(|| {
-                crate::CodegenError::LLVMError("ntsc_async_op_result not declared".into())
-            })?;
+            .get_function(reader)
+            .ok_or_else(|| crate::CodegenError::LLVMError(format!("{reader} not declared")))?;
         let result = fn_ctx
             .builder
             .build_call(result_fn, &[handle.into()], "rust_async_result")?;
         let value = call_result_to_value(fn_ctx, &result);
-        // A worker-thread throw arrives re-raised by `ntsc_async_op_result`
-        // on this thread; unwind the goroutine exactly like a synchronous
-        // bridged call would.
-        fn_ctx.emit_pending_exception_check()?;
+        // Release the completed operation before a worker error unwinds the awaiter.
         let drop_fn = fn_ctx
             .module
             .get_function("ntsc_async_op_drop")
@@ -1997,6 +1999,25 @@ pub(crate) fn emit_await_resume<'ctx>(
         fn_ctx
             .builder
             .build_store(child_slot, fn_ctx.context.i64_type().const_zero())?;
+
+        fn_ctx.emit_pending_exception_check()?;
+        let value = match &info.child_ret_ty {
+            Ty::Bool => fn_ctx
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::NE,
+                    value.into_int_value(),
+                    fn_ctx.context.i64_type().const_zero(),
+                    "rust_async_bool",
+                )?
+                .into(),
+            Ty::Float => fn_ctx.builder.build_bit_cast(
+                value,
+                fn_ctx.context.f64_type(),
+                "rust_async_float",
+            )?,
+            _ => value,
+        };
 
         match stmt {
             Stmt::Expression {

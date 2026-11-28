@@ -100,6 +100,31 @@ root alias. Array declarations, discarded direct/method results, and borrowed
 array temporaries are checked for leaks. This runtime fixture complements, but
 does not replace, the third-party Cargo checks.
 
+## Scalar APIs and generator performance
+
+The generator now bridges both public predicates in `unicode-ident 1.0.24`,
+`is_xid_start` and `is_xid_continue`. In `data-encoding 2.11.1` it adds
+`Encoding::decode_len` and `Encoding::decode_mut`, which return fallible
+byte counts. Each function also has an offloaded alias. On Linux a Neutron
+program called the identifier predicate with U+03BB, obtained a decoded length
+of two for four hex digits, and caught the error for three digits.
+Generated adaptors for both crates, `regex 1.13.1` and `serde_json 1.0.154`
+passed offline Cargo checks.
+
+The table compares the release-mode emitter at `81267c7` with the scalar API
+changes. Each cell shows the median elapsed milliseconds across nine local
+Linux runs, alternating the order of the two versions. Both read the same
+cached upstream sources. The cold case starts with an empty output directory.
+The unchanged case refreshes the registry copy's eviction timestamp as a normal
+fetch does. The edited case appends a public function to the scratch source.
+Timings include process startup, discovery and output as needed. Cargo
+compilation and network access are outside the measurement.
+
+| Crate | Cold, before → after | Unchanged, before → after | Edited, before → after |
+| --- | ---: | ---: | ---: |
+| `regex 1.13.1` | 101.5 → 90.3 | 102.0 → 2.4 | 100.7 → 93.3 |
+| `serde_json 1.0.154` | 151.5 → 125.0 | 147.9 → 2.4 | 140.7 → 123.9 |
+
 ## Remaining blockers
 
 - Generic impl/self types need explicit, validated monomorphization; this audit

@@ -99,6 +99,7 @@ nullable handles for values that already have a runtime handle:
 | `Option<int>`, `Option<bool>`, `Option<float>` | an option cell handle, `0` for `None` | option operations / nullness checks |
 | `Option<String>` / `Option<Vec<T>>` | a nullable string or array handle | test for `0` before using the handle |
 | `Option<Struct>` | a nullable object handle | test for `0`, then use object accessors or methods |
+| `Result<usize, E>`, `Result<bool, E>`, `Result<f32, E>` and other integer or float widths | an integer, boolean, or float | direct calls and `await` return the success value. Integer overflow raises an exception. |
 | `Result<T, E>` | the `Ok` payload representation | `Err` becomes a catchable Neutron exception |
 
 The generated manifest is authoritative for nested and foreign types. Do not

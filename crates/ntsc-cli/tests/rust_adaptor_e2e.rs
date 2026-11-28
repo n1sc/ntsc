@@ -388,3 +388,87 @@ fn fixed_bytes_and_fluent_receivers_preserve_ownership_and_fail_closed() {
     );
     assert!(!stderr.contains("memory leak detected"), "{stderr}");
 }
+
+#[test]
+fn scalar_bridges_work_from_neutron_in_direct_and_awaited_calls() {
+    let project =
+        Fixture(std::env::temp_dir().join(format!("ntsc_scalar_bridge_{}", std::process::id())));
+    write(
+        &project.0,
+        "api/Cargo.toml",
+        "[package]\nname = \"scalar_api\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &project.0,
+        "api/src/lib.rs",
+        r#"
+        pub fn unicode(c: char) -> char { c }
+        pub fn count(fail: bool) -> Result<i64, ()> { if fail { Err(()) } else { Ok(-42) } }
+        pub fn fraction() -> Result<f32, ()> { Ok(-1.25) }
+        pub fn enabled() -> Result<bool, ()> { Ok(true) }
+        pub fn wide() -> Result<u128, ()> { Ok(u128::MAX) }
+    "#,
+    );
+    write(
+        &project.0,
+        "neutron.toml",
+        r#"
+        [package]
+        entry = "main.nt"
+        output = "scalar-demo"
+        compiler = ">=0.1.0"
+        [experimental]
+        rust_modules = true
+        [rust-deps.scalar_api]
+        path = "api"
+    "#,
+    );
+    let run = |source: &str| {
+        write(&project.0, "main.nt", source);
+        std::process::Command::new(env!("CARGO_BIN_EXE_ntsc"))
+            .arg("run")
+            .current_dir(&project.0)
+            .env("NTSC_CARGO_HOME", project.0.join("cache"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .output()
+            .unwrap()
+    };
+    let output = run(r#"
+        use @scalar_api
+        async fun main() -> int {
+            say(@scalar_api.unicode(128578))
+            try { @scalar_api.unicode(55296) } catch (err) { say("invalid scalar") }
+            try { @scalar_api.unicode(4294967361) } catch (err) { say("out of range") }
+            say(@scalar_api.count(false) + 1)
+            say(@scalar_api.fraction() * 2.0)
+            if (@scalar_api.enabled()) { say("enabled") }
+            try { @scalar_api.count(true) } catch (err) { say("error") }
+            try { @scalar_api.wide() } catch (err) { say("overflow") }
+            var int n = await @scalar_api.count_async(false)
+            var float f = await @scalar_api.fraction_async()
+            var bool b = await @scalar_api.enabled_async()
+            if (n == -42) { say("async integer") }
+            if (f == -1.25) { say("async float") }
+            if (b) { say("async enabled") }
+            return 0
+        }
+    "#);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+    assert!(stdout.ends_with("128578\ninvalid scalar\nout of range\n-41\n-2.5\nenabled\nerror\noverflow\nasync integer\nasync float\nasync enabled\n"), "{stdout}");
+    assert!(!stderr.contains("memory leak detected"), "{stderr}");
+
+    let failed = run(r#"
+        use @scalar_api
+        async fun main() -> int {
+            var int value = await @scalar_api.count_async(true)
+            return value
+        }
+    "#);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        !failed.status.success() && stderr.contains("returned Err"),
+        "{stderr}"
+    );
+}
