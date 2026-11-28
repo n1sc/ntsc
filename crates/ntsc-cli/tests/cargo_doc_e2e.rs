@@ -202,7 +202,7 @@ fn cargo_doc_no_open_uses_manifest_for_aliases_counts_and_html() {
     assert!(normalized.contains("type=\"search\""), "{html}");
     assert!(normalized.contains("<nav>"), "{html}");
     assert!(normalized.contains("href=\"#functions-0\""), "{html}");
-    assert!(normalized.contains("href=\"#functions-1\""), "{html}");
+    assert!(normalized.contains("href=\"#not-exposed\""), "{html}");
     assert!(
         normalized.contains("await@foo_bar.legacy_async()"),
         "{html}"
@@ -231,6 +231,43 @@ fn cargo_doc_no_open_uses_manifest_for_aliases_counts_and_html() {
     let html = std::fs::read_to_string(html_path).unwrap();
     assert!(html.contains("legacy_async"), "{html}");
     assert!(!html.contains("different_cached_api"), "{html}");
+}
+
+#[test]
+fn cargo_doc_previews_only_the_locked_source() {
+    let fixture = Fixture::new("preview");
+    let cache_home = fixture.0.join("ntsc-cargo");
+    let cargo_home = fixture.0.join("cargo-home");
+    let (fake_bin, marker) = fake_opener(&fixture.0);
+    write_project(&fixture.0);
+    for (version, name) in [("1.0.0", "wanted"), ("1.9.9", "wrong_version")] {
+        let package = cargo_home.join(format!(
+            "registry/src/index.crates.io-0000/foo-bar-{version}"
+        ));
+        write_file(
+            &package,
+            "Cargo.toml",
+            &format!("[package]\nname = \"foo-bar\"\nversion = \"{version}\"\n"),
+        );
+        write_file(
+            &package,
+            "src/lib.rs",
+            &format!("pub fn {name}(value: u8) -> u8 {{ value }}"),
+        );
+    }
+    let output = run_doc(
+        &fixture.0,
+        &cache_home,
+        &cargo_home,
+        &fake_bin,
+        &marker,
+        &["foo-bar", "--no-open"],
+    );
+    let stdout = assert_success(&output);
+    assert!(stdout.contains("@foo_bar.wanted(value: int)"), "{stdout}");
+    assert!(!stdout.contains("wrong_version"), "{stdout}");
+    assert!(stdout.contains("ntsc build"), "{stdout}");
+    assert!(!fixture.0.join(".ntsc/foo-bar/foo-bar.export.html").exists());
 }
 
 #[cfg(target_os = "linux")]

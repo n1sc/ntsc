@@ -230,10 +230,14 @@ ntsc cargo coverage mathish         # manifest coverage counts
 
 `ntsc cargo doc` prints a terminal summary, writes a searchable HTML page, and
 opens it in the system browser. Use `--no-open` in SSH/CI environments. The
-page shows exact Neutron calls, return types, Rust doc comments, callbacks, and
-unsupported public signatures. It reads the generated export manifest as the
-source of truth; run `ntsc build` to refresh it after changing the dependency
-or generator.
+page starts with an import and, when possible, a Neutron usage example.
+Choose a type in the sidebar to find its methods. If a constructor or another
+function returns that type, the section links to it.
+Each entry shows the call, its arguments and its return value. Expand
+**Call asynchronously** for the generated `await` form or **Full Rust
+documentation** for longer upstream notes and examples. Search also includes
+unavailable signatures and the reason each one was skipped. Run `ntsc build`
+to refresh the export manifest after changing the dependency or generator.
 
 To audit already-cached crate sources without fetching dependencies or building
 their adaptors, use the repository's read-only coverage example:

@@ -66,6 +66,8 @@ pub struct Func {
     pub unit_variant: bool,
     /// The marshalable parameter kinds, in declaration order.
     pub params: Vec<ParamKind>,
+    /// Argument names for Neutron-facing documentation, in call order.
+    pub param_names: Vec<String>,
     /// Field names for struct enum variants; empty for ordinary functions and tuple variants.
     pub field_names: Vec<String>,
     /// Whether each param was originally a reference (`&T`/`&mut T`) and must
@@ -538,8 +540,18 @@ pub fn emit_adaptor_from_source(
     );
     write_if_changed(&dir.join("src").join("lib.rs"), &lib)?;
 
+    let description = std::fs::read_to_string(dep_src.join("Cargo.toml"))
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|toml| {
+            toml.get("package")?
+                .get("description")?
+                .as_str()
+                .map(str::to_owned)
+        });
     let export_manifest = export_manifest_content(
         name,
+        description,
         &discovered.functions,
         &discovered.unsupported,
         &discovered.callbacks,
@@ -557,7 +569,7 @@ pub fn emit_adaptor_from_source(
 /// output changes in a way that `API_METADATA_SCHEMA_VERSION` does not already
 /// capture — new marshalling rules, bridge templates, or type-tag encodings —
 /// so adaptors cached by the previous generator are re-emitted.
-pub const ADAPTOR_EMIT_REVISION: u32 = 8;
+pub const ADAPTOR_EMIT_REVISION: u32 = 9;
 
 /// FNV-1a fingerprint of every input that shapes a generated adaptor: the
 /// crate's identity and resolved features, a digest of its source tree (so an
@@ -2633,6 +2645,7 @@ fn field_bridge_fn(ctx: &EmitCtx<'_>, func: &Func) -> String {
 /// never rewrite an unchanged manifest.
 fn export_manifest_content(
     name: &str,
+    description: Option<String>,
     functions: &[Func],
     unsupported: &[UnsupportedApi],
     callbacks: &[CallbackBridge],
@@ -2645,7 +2658,18 @@ fn export_manifest_content(
             .iter()
             .enumerate()
             .map(|(index, kind)| ExportParam {
-                name: format!("a{index}"),
+                name: func
+                    .param_names
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| format!("arg{}", index + 1)),
+                help: match kind {
+                    ParamKind::Char => Some("Unicode scalar value as an integer.".into()),
+                    ParamKind::Duration => Some("Duration in milliseconds.".into()),
+                    ParamKind::FixedBytes(len) => Some(format!("Exactly {len} bytes.")),
+                    ParamKind::FixedArray(_, len) => Some(format!("Exactly {len} elements.")),
+                    _ => None,
+                },
                 tier: 1,
                 ty: param_type_name(kind),
                 origin: param_origin(kind),
@@ -2705,7 +2729,8 @@ fn export_manifest_content(
                 params: param
                     .map(|ty| {
                         vec![ExportParam {
-                            name: "a0".into(),
+                            name: "index".into(),
+                            help: None,
                             tier: 1,
                             ty: ty.into(),
                             origin: None,
@@ -2743,6 +2768,7 @@ fn export_manifest_content(
     let manifest = ExportManifest {
         schema_version: API_METADATA_SCHEMA_VERSION,
         module: name.to_string(),
+        description,
         functions: entries,
         callbacks: callbacks
             .iter()
@@ -3820,6 +3846,7 @@ pub fn discover_public_api_with_features(
             trait_dispatch: None,
             unit_variant: false,
             params: vec![ParamKind::Int("u64".into())],
+            param_names: vec!["value".into()],
             field_names: Vec::new(),
             param_ref: vec![ParamRef::Owned],
             ret: RetKind::Object(type_path.clone().into()),
@@ -3840,6 +3867,7 @@ pub fn discover_public_api_with_features(
             trait_dispatch: None,
             unit_variant: false,
             params: vec![ParamKind::Object(type_path.clone().into())],
+            param_names: vec!["receiver".into()],
             field_names: Vec::new(),
             param_ref: vec![ParamRef::Ref],
             ret: RetKind::Int("u64".into()),
@@ -3875,6 +3903,7 @@ pub fn discover_public_api_with_features(
                 trait_dispatch: None,
                 unit_variant: false,
                 params: Vec::new(),
+                param_names: Vec::new(),
                 field_names: Vec::new(),
                 param_ref: Vec::new(),
                 ret: RetKind::Object(type_path.clone().into()),
@@ -3897,6 +3926,7 @@ pub fn discover_public_api_with_features(
                     ParamKind::Object(type_path.clone().into()),
                     ParamKind::Object(type_path.clone().into()),
                 ],
+                param_names: vec!["left".into(), "right".into()],
                 field_names: Vec::new(),
                 param_ref: vec![ParamRef::Owned, ParamRef::Owned],
                 ret: RetKind::Object(type_path.clone().into()),
@@ -4008,11 +4038,12 @@ pub fn discover_public_api_with_features(
                 trait_dispatch: None,
                 unit_variant: false,
                 params: vec![ParamKind::Object(type_path.clone().into())],
+                param_names: vec!["receiver".into()],
                 field_names: vec![field_name.clone()],
                 param_ref: vec![ParamRef::Ref],
                 ret,
                 is_async: false,
-                doc: String::new(),
+                doc: format!("Reads the `{field_name}` field of `{type_path}`."),
                 is_unsafe: false,
             });
             // The matching setter writes the same tier-1 kinds back:
@@ -4033,11 +4064,12 @@ pub fn discover_public_api_with_features(
                         trait_dispatch: None,
                         unit_variant: false,
                         params: vec![ParamKind::Object(type_path.clone().into()), kind.clone()],
+                        param_names: vec!["receiver".into(), "value".into()],
                         field_names: vec![field_name.clone()],
                         param_ref: vec![ParamRef::Ref, ParamRef::Owned],
                         ret: RetKind::Unit,
                         is_async: false,
-                        doc: String::new(),
+                        doc: format!("Sets the `{field_name}` field of `{type_path}`."),
                         is_unsafe: false,
                     });
                 }
@@ -4066,6 +4098,7 @@ pub fn discover_public_api_with_features(
                 trait_dispatch: None,
                 unit_variant: true,
                 params: Vec::new(),
+                param_names: Vec::new(),
                 field_names: Vec::new(),
                 param_ref: Vec::new(),
                 ret: RetKind::Object(type_path.clone().into()),
@@ -4131,6 +4164,7 @@ pub fn discover_public_api_with_features(
             trait_dispatch: None,
             unit_variant: false,
             params,
+            param_names: field_names.clone(),
             field_names,
             param_ref,
             ret: RetKind::Object(type_path.clone().into()),
@@ -4174,6 +4208,7 @@ pub fn discover_public_api_with_features(
             trait_dispatch: None,
             unit_variant: false,
             params: Vec::new(),
+            param_names: Vec::new(),
             field_names: Vec::new(),
             param_ref: Vec::new(),
             ret: RetKind::Object(type_path.clone().into()),
@@ -6686,6 +6721,7 @@ fn classify_fn(
         trait_dispatch: None,
         unit_variant: false,
         params,
+        param_names: signature_param_names(&fn_item.sig),
         field_names: Vec::new(),
         param_ref,
         ret,
@@ -7142,6 +7178,7 @@ fn classify_impl(
             },
             unit_variant: false,
             params,
+            param_names: signature_param_names(&fn_item.sig),
             field_names: Vec::new(),
             param_ref,
             ret,
@@ -7905,6 +7942,20 @@ fn expand_signature_aliases(sig: &mut syn::Signature, module_path: &[String], in
         let expanded = expand_type_aliases(ty, module_path, index);
         **ty = qualify_foreign_ty(&expanded, module_path, index);
     }
+}
+
+fn signature_param_names(sig: &syn::Signature) -> Vec<String> {
+    sig.inputs
+        .iter()
+        .enumerate()
+        .map(|(index, arg)| match arg {
+            syn::FnArg::Receiver(_) => "receiver".to_owned(),
+            syn::FnArg::Typed(arg) => match arg.pat.as_ref() {
+                syn::Pat::Ident(pat) => pat.ident.to_string().trim_start_matches("r#").to_owned(),
+                _ => format!("arg{}", index + 1),
+            },
+        })
+        .collect()
 }
 
 /// The bridgeable receiver kind of one method receiver, or `None` for
@@ -11034,6 +11085,7 @@ mod tests {
 
         let export = export_manifest_content(
             "cbtest",
+            None,
             &discovered.functions,
             &discovered.unsupported,
             &discovered.callbacks,
@@ -11331,6 +11383,7 @@ mod tests {
 
         let export = export_manifest_content(
             "colltest",
+            None,
             &discovered.functions,
             &discovered.unsupported,
             &discovered.callbacks,
@@ -11496,6 +11549,7 @@ mod tests {
 
         let export = export_manifest_content(
             "boundtest",
+            None,
             &discovered.functions,
             &discovered.unsupported,
             &discovered.callbacks,
@@ -11600,6 +11654,7 @@ mod tests {
 
         let export = export_manifest_content(
             "impltest",
+            None,
             &discovered.functions,
             &discovered.unsupported,
             &discovered.callbacks,
@@ -12159,6 +12214,7 @@ mod tests {
         let second = discover_public_api(&crate_dir.0);
         let first_text = export_manifest_content(
             "order",
+            None,
             &first.functions,
             &first.unsupported,
             &first.callbacks,
@@ -12166,6 +12222,7 @@ mod tests {
         .unwrap();
         let second_text = export_manifest_content(
             "order",
+            None,
             &second.functions,
             &second.unsupported,
             &second.callbacks,
@@ -12177,7 +12234,10 @@ mod tests {
         // unsupported entries (no `return` key) sort by name.
         let value: serde_json::Value = serde_json::from_str(&first_text).unwrap();
         let entries = value["functions"].as_array().unwrap();
-        assert!(entries.iter().any(|entry| entry["name"] == "alpha_ok"));
+        for name in ["alpha_ok", "alpha_ok_async"] {
+            let entry = entries.iter().find(|entry| entry["name"] == name).unwrap();
+            assert_eq!(entry["params"][0]["name"], "name");
+        }
         let untyped: Vec<&str> = entries
             .iter()
             .filter(|entry| entry.get("return").is_none())
@@ -12683,6 +12743,7 @@ mod tests {
         // borrow-or-Arc receiver path, and it all compiles.
         let export = export_manifest_content(
             "arctest",
+            None,
             &discovered.functions,
             &discovered.unsupported,
             &discovered.callbacks,

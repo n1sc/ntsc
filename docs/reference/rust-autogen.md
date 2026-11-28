@@ -180,6 +180,7 @@ Scalar option cells are libc-allocated (`_ntsc_option_cell` /
 ## Manifest
 
 Top level: `schema_version` (currently 3), `module` (the crate name),
+optional `description` from the Cargo package,
 `functions` (bridges, async aliases, and poll entries, then
 unsupported items), `callbacks` (trait, generated type, methods with
 queued argument labels in order). `types`/`enums` are reserved and
@@ -188,6 +189,8 @@ empty in v3.
 A typed entry carries `name`, `path` (crate-rooted call path),
 `status` (`"typed"`), `params` (`[{name, tier, type}]`),
 `return` (`{tier, type}`), `symbol`, `async`, and optional `doc`.
+Parameter names follow the Rust declaration where available. An optional
+`help` string explains argument units or required lengths in Neutron.
 An untyped entry carries `name`, `path`, `status` (one of
 `"opaque"`, `"conditional"`, `"unsupported"`, `"probe_failed"`),
 `reason`, and optional `signature`. Only tier-1 labels appear

@@ -463,7 +463,7 @@ fn read_cargo_lock(path: &Path, manifest: &Manifest) -> CargoResult<Vec<LockedDe
 }
 
 /// Where the host cargo extracts registry sources (`~/.cargo/registry/src`).
-fn cargo_registry_src() -> PathBuf {
+pub(crate) fn cargo_registry_src() -> PathBuf {
     if let Some(home) = std::env::var_os("CARGO_HOME") {
         return PathBuf::from(home).join("registry").join("src");
     }
