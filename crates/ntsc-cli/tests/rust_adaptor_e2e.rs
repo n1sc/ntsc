@@ -670,3 +670,124 @@ fn compiler_discovery_runs_derived_and_macro_generated_apis() {
         );
     }
 }
+
+#[test]
+fn scoped_rust_expressions_and_sessions_run_through_the_cli() {
+    let project =
+        Fixture(std::env::temp_dir().join(format!("ntsc_rust_expressions_{}", std::process::id())));
+    write(
+        &project.0,
+        "api/Cargo.toml",
+        "[package]\nname='scope-api'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &project.0,
+        "api/src/lib.rs",
+        r#"
+        #[macro_export]
+        macro_rules! repeat { ($x:expr; $n:expr) => { ($x).repeat($n) }; }
+        pub fn size<const N: usize>() -> i64 { N as i64 }
+        #[macro_export]
+        macro_rules! label { ($fmt:literal, $value:expr) => { format!($fmt, $value) }; }
+        pub unsafe fn promised(n: i64) -> i64 { n + 1 }
+        pub unsafe fn first(values: &[i64]) -> i64 { *values.get_unchecked(0) }
+        pub fn twice(n: i64, f: &mut dyn FnMut(i64) -> i64) -> i64 { f(n) + f(n) }
+        pub struct Book(String);
+        static DROPS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        impl Drop for Book { fn drop(&mut self) { DROPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst); } }
+        pub fn drops() -> i64 { DROPS.load(std::sync::atomic::Ordering::SeqCst) }
+        impl Book {
+            pub fn new(text: String) -> Self { Self(text) }
+            pub fn name(&self) -> &str { &self.0 }
+        }
+        pub struct Reader<'a>(pub std::str::Bytes<'a>);
+        pub fn read(s: &str) -> Reader<'_> { Reader(s.bytes()) }
+    "#,
+    );
+    write(
+        &project.0,
+        "neutron.toml",
+        "[package]\nentry='main.nt'\noutput='scope'\ncompiler='>=0.1.0'\n[experimental]\nrust_modules=true\n[rust-deps.scope-api]\npath='api'\n",
+    );
+    let run = |source: &str| {
+        write(&project.0, "main.nt", source);
+        std::process::Command::new(env!("CARGO_BIN_EXE_ntsc"))
+            .arg("run")
+            .current_dir(&project.0)
+            .env("NTSC_CARGO_HOME", project.0.join("cache"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .output()
+            .unwrap()
+    };
+    let program = r##"
+        use @scope_api as api
+        fun main() {
+            say("" + @api.size::<{ 1 << 9 }>() as int)
+            say(@api.label!("size {}", 513) as string)
+            unsafe { say("" + @api.promised(41) as int) }
+            var array[int] raw = @api!(bytes, r"vec![255, 0]")
+            say("" + @api!(int, r"i64::from(arg0[0])", raw))
+            say(@api!(string, r#"{ let suffix = |s: String| dep::repeat!(s; 2) + "!"; suffix(arg0) }"#, "ab"))
+            var int total = 1
+            var string word = "callback"
+            say(@api.twice(2, fun(int n) -> int { total = total + n; say(word); return total }))
+            say("" + total)
+            var book = @api.Book_new("owned")
+            say(@api!(string, r"arg0.name().to_owned()", book))
+            var pages = @api!(session, r"{ let s = arg0.name(); session.yield_value(s.len() as i64).await; i64::from(s.as_bytes()[0]) }", take: book)
+            say(pages.resume(0))
+            say(pages.resume(0))
+            {
+                var unfinished = @api!(session, r#"{ let book = dep::Book::new("held".into()); session.yield_value(9).await; book.name().len() as i64 }"#)
+                unfinished.resume(0)
+            }
+            say(@api.drops())
+            var stream = @api!(session, r#"{
+                let mut reader = dep::read(&arg0);
+                let a = reader.0.next().unwrap();
+                let b = session.yield_value(i64::from(a)).await;
+                i64::from(reader.0.next().unwrap()) + b
+            }"#, "AB")
+            say(stream.resume(0))
+            say(stream.resume(2))
+            if (stream.done()) { say("done") }
+            try { stream.resume(0) } catch (err) { say("closed") }
+            unsafe { say("" + @api!(int, r"unsafe { dep::first(&[arg0]) }", 42)) }
+        }
+    "##;
+    for shift in [9, 8] {
+        let output = run(&program.replace("1 << 9", &format!("1 << {shift}")));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(
+            stdout.ends_with(&format!(
+                "{}\nsize 513\n42\n255\nabab!\ncallback\ncallback\n8\n5\nowned\n5\n111\n2\n65\n68\ndone\nclosed\n42\n",
+                1 << shift
+            )),
+            "{stdout}"
+        );
+        assert!(!stderr.contains("memory leak detected"), "{stderr}");
+    }
+    for (source, diagnostic) in [
+        (
+            r#"say("" + @scope_api.promised(1) as int)"#,
+            "requires unsafe",
+        ),
+        (
+            r#"say("" + @scope_api!(int, r"unsafe { dep::first(&[5]) }"))"#,
+            "usage of an `unsafe` block",
+        ),
+        (
+            r##"say("" + @scope_api!(int, r#"{ let _: &'static str = &arg0; 1 }"#, "local"))"##,
+            "does not live long enough",
+        ),
+    ] {
+        let denied = run(&format!("use @scope_api\nfun main() {{ {source} }}"));
+        let stderr = String::from_utf8_lossy(&denied.stderr);
+        assert!(
+            !denied.status.success() && stderr.contains(diagnostic),
+            "{stderr}"
+        );
+    }
+}

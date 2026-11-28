@@ -172,6 +172,14 @@ fn lower_rust_call_result<'ctx>(
         Some(label) => super::rust_array_elem_ty(label).unwrap_or(Ty::String),
         _ => Ty::String,
     };
+    lower_typed_rust_result(fn_ctx, raw, ret_ty)
+}
+
+pub(super) fn lower_typed_rust_result<'ctx>(
+    fn_ctx: &FunctionContext<'ctx, '_>,
+    raw: BasicValueEnum<'ctx>,
+    ret_ty: Ty,
+) -> (BasicValueEnum<'ctx>, Ty) {
     let lowered = match &ret_ty {
         Ty::Bool => {
             let raw = raw.into_int_value();
@@ -223,6 +231,9 @@ pub(crate) fn rust_object_label_type(label: &str) -> Option<String> {
 /// call site classifies through this one predicate, so a user object-returning
 /// call is tracked and released exactly like a bridge call.
 pub(crate) fn fresh_object_call(expr: &Expr) -> Option<(String, String)> {
+    if let Expr::Grouping { expression, .. } = expr {
+        return fresh_object_call(expression);
+    }
     fresh_bridge_object_call(expr).or_else(|| user_object_call(expr))
 }
 
@@ -1021,6 +1032,29 @@ pub(crate) fn flatten_array_elements(elements: &[Expr]) -> Result<Vec<&Expr>, cr
     Ok(flat)
 }
 
+struct RustArguments<'ctx> {
+    abi: Vec<BasicMetadataValueEnum<'ctx>>,
+    scoped: Vec<BasicValueEnum<'ctx>>,
+}
+
+impl<'ctx> RustArguments<'ctx> {
+    fn call(
+        self,
+        ctx: &FunctionContext<'ctx, '_>,
+        target: FunctionValue<'ctx>,
+    ) -> Result<inkwell::values::CallSiteValue<'ctx>, crate::CodegenError> {
+        let result = ctx.builder.build_call(target, &self.abi, "rust_call")?;
+        for key in self.scoped {
+            ctx.builder.build_call(
+                ctx.module.get_function("ntsc_callback_i64_end").unwrap(),
+                &[key.into()],
+                "",
+            )?;
+        }
+        Ok(result)
+    }
+}
+
 fn rust_abi_arguments<'ctx>(
     fn_ctx: &mut FunctionContext<'ctx, '_>,
     krate: &str,
@@ -1028,7 +1062,7 @@ fn rust_abi_arguments<'ctx>(
     expressions: &[Expr],
     values: &[TypedValue<'ctx>],
     receiver: bool,
-) -> Result<Vec<BasicMetadataValueEnum<'ctx>>, crate::CodegenError> {
+) -> Result<RustArguments<'ctx>, crate::CodegenError> {
     let callbacks = super::RUST_CALLBACK_ARGS
         .with(|m| m.borrow().get(&super::table_key(krate, bridge)).cloned());
     let offset = usize::from(receiver);
@@ -1040,18 +1074,49 @@ fn rust_abi_arguments<'ctx>(
             "wrong argument count for Rust callback API `{bridge}`"
         )));
     }
-    values.iter().enumerate().map(|(i, value)| {
-        if callbacks.as_ref().is_some_and(|(_, indices)| indices.contains(&(i + offset))) {
-            if !matches!(expressions.get(i), Some(Expr::Lambda { body, .. }) if !body.is_empty()) ||
-                !matches!(&value.ntsc_type, Ty::Function { params, return_type } if params.as_slice() == [Ty::Int] && return_type.as_ref() == &Ty::Int) {
-                return Err(crate::CodegenError::LLVMError(format!("argument {} to `{bridge}` requires a Neutron lambda of type fun(int) -> int", i + offset + 1)));
-            }
-            let register = fn_ctx.module.get_function("ntsc_callback_i64_register").ok_or_else(|| crate::CodegenError::LLVMError("missing callback registration function".into()))?;
-            let registered = fn_ctx.builder.build_call(register, &[value.value.into()], "registered_callback")?;
-            return Ok(call_result_to_value(fn_ctx, &registered).into());
+    let mut scoped = Vec::new();
+    let mut abi = Vec::with_capacity(values.len());
+    for (i, value) in values.iter().enumerate() {
+        let position = i + offset;
+        let is_callback = callbacks
+            .as_ref()
+            .is_some_and(|(_, indices)| indices.contains(&position));
+        if !is_callback {
+            abi.push(coerce_to_i64(fn_ctx, value.value)?.into());
+            continue;
         }
-        Ok(coerce_to_i64(fn_ctx, value.value)?.into())
-    }).collect()
+        let inline =
+            matches!(expressions.get(i), Some(Expr::Lambda { body, .. }) if !body.is_empty());
+        let signature_matches = matches!(&value.ntsc_type, Ty::Function { params, return_type }
+            if params.as_slice() == [Ty::Int] && return_type.as_ref() == &Ty::Int);
+        if !inline || !signature_matches {
+            return Err(crate::CodegenError::LLVMError(format!(
+                "argument {} to `{bridge}` requires a Neutron lambda of type fun(int) -> int",
+                position + 1
+            )));
+        }
+        let mut registration_args = vec![value.value.into()];
+        let environment = fn_ctx.callback_envs.get(&value.value.into_pointer_value());
+        let symbol = if let Some(env) = environment {
+            registration_args.push((*env).into());
+            "ntsc_callback_i64_scope"
+        } else {
+            "ntsc_callback_i64_register"
+        };
+        let register = fn_ctx.module.get_function(symbol).ok_or_else(|| {
+            crate::CodegenError::LLVMError(format!("missing runtime function `{symbol}`"))
+        })?;
+        let registered =
+            fn_ctx
+                .builder
+                .build_call(register, &registration_args, "registered_callback")?;
+        let key = call_result_to_value(fn_ctx, &registered);
+        if environment.is_some() {
+            scoped.push(key);
+        }
+        abi.push(key.into());
+    }
+    Ok(RustArguments { abi, scoped })
 }
 
 pub(super) fn select_call_bridge(
@@ -1131,6 +1196,36 @@ fn enum_call_target<'ctx>(
 }
 
 pub(crate) fn emit_call<'ctx>(
+    fn_ctx: &mut FunctionContext<'ctx, '_>,
+    callee: &Expr,
+    arguments: &[Expr],
+) -> Result<TypedValue<'ctx>, crate::CodegenError> {
+    let saved = std::mem::take(&mut fn_ctx.allowed_callbacks);
+    if arguments
+        .iter()
+        .any(|arg| matches!(arg, Expr::Lambda { .. }))
+        && let Some((krate, bridge)) = rust_call_target(callee)
+        && !super::rust_async(&krate, &bridge)
+        && let Some((_, indices)) =
+            RUST_CALLBACK_ARGS.with_borrow(|m| m.get(&table_key(&krate, &bridge)).cloned())
+    {
+        let offset = usize::from(
+            matches!(callee, Expr::Member { object, .. } if matches!(object.as_ref(), Expr::Variable { name } if fn_ctx.lookup_var(name.lexeme()).is_some())),
+        );
+        for (i, arg) in arguments.iter().enumerate() {
+            if let Expr::Lambda { span, .. } = arg
+                && indices.contains(&(i + offset))
+            {
+                fn_ctx.allowed_callbacks.push(*span);
+            }
+        }
+    }
+    let result = emit_call_inner(fn_ctx, callee, arguments);
+    fn_ctx.allowed_callbacks = saved;
+    result
+}
+
+fn emit_call_inner<'ctx>(
     fn_ctx: &mut FunctionContext<'ctx, '_>,
     callee: &Expr,
     arguments: &[Expr],
@@ -1506,7 +1601,7 @@ pub(crate) fn emit_call<'ctx>(
             });
             let llvm_args =
                 rust_abi_arguments(fn_ctx, &crate_name, &bare, &arguments, &arg_values, false)?;
-            let result = fn_ctx.builder.build_call(fn_val, &llvm_args, "rust_call")?;
+            let result = llvm_args.call(fn_ctx, fn_val)?;
             let ret_val = call_result_to_value(fn_ctx, &result);
             emit_drop_borrowed_fresh_args(fn_ctx, &arguments, &arg_values, &[])?;
             super::share_object_call_args(
@@ -1640,6 +1735,9 @@ pub(crate) fn emit_call<'ctx>(
     if let Expr::Member { object, property } = callee {
         let prop_name = property.lexeme();
 
+        if let Some(output) = ntsc_ast::rust::RustType::from_member(prop_name) {
+            return super::rust_expression::emit(fn_ctx, callee, &arguments, output);
+        }
         if let Some((crate_name, bridge_name, _path)) = rust_member_call_target(callee) {
             if super::rust_async(&crate_name, &bridge_name) {
                 return Err(crate::CodegenError::LLVMError(format!(
@@ -1668,7 +1766,7 @@ pub(crate) fn emit_call<'ctx>(
                 &arg_values,
                 false,
             )?;
-            let result = fn_ctx.builder.build_call(fn_val, &llvm_args, "rust_call")?;
+            let result = llvm_args.call(fn_ctx, fn_val)?;
             let ret_val = call_result_to_value(fn_ctx, &result);
             let (ret_val, ret_ty) =
                 lower_rust_call_result(fn_ctx, ret_val, &crate_name, &bridge_name);
@@ -1980,10 +2078,31 @@ pub(crate) fn emit_call<'ctx>(
             && let Some((bridge_name, _ret_label)) =
                 super::rust_method(&crate_name, &type_path, prop_name)
         {
+            if type_path == "#RustSession"
+                && !matches!(
+                    (prop_name, arg_values.as_slice()),
+                    ("done", [])
+                        | (
+                            "resume",
+                            [TypedValue {
+                                ntsc_type: Ty::Int,
+                                ..
+                            }]
+                        )
+                )
+            {
+                return Err(crate::CodegenError::LLVMError(format!(
+                    "Rust session expects done() or resume(int), got {prop_name}"
+                )));
+            }
             let bridge_name =
                 select_call_bridge(&crate_name, &bridge_name, &arguments, &arg_values, true)?;
             let crate_escaped = crate_name.replace('-', "_");
-            let symbol = format!("ntsc_adaptor_{crate_escaped}_{bridge_name}");
+            let symbol = if type_path == "#RustSession" {
+                format!("__ntsc_session_{crate_escaped}_{prop_name}")
+            } else {
+                format!("ntsc_adaptor_{crate_escaped}_{bridge_name}")
+            };
             let i64_ty = fn_ctx.context.i64_type();
             let mut param_tys: Vec<inkwell::types::BasicMetadataTypeEnum> =
                 arg_values.iter().map(|_| i64_ty.into()).collect();
@@ -2003,10 +2122,8 @@ pub(crate) fn emit_call<'ctx>(
                 true,
             )?;
             let receiver = coerce_to_i64(fn_ctx, obj_val.value)?;
-            llvm_args.insert(0, receiver.into());
-            let result = fn_ctx
-                .builder
-                .build_call(fn_val, &llvm_args, "rust_method")?;
+            llvm_args.abi.insert(0, receiver.into());
+            let result = llvm_args.call(fn_ctx, fn_val)?;
             let ret_val = call_result_to_value(fn_ctx, &result);
             let (ret_val, ret_ty) =
                 lower_rust_call_result(fn_ctx, ret_val, &crate_name, &bridge_name);

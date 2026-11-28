@@ -186,7 +186,7 @@ fn cargo_doc_no_open_uses_manifest_for_aliases_counts_and_html() {
     assert!(stdout.contains("use @foo_bar"), "{stdout}");
     assert!(
         stdout.contains(
-            "API: 2 callable functions (1 synchronous, 1 async), 2 not exposed, 1 callbacks"
+            "API: 2 generated calls (1 synchronous, 1 async), 2 without a generated call, 1 callbacks"
         ),
         "{stdout}"
     );
@@ -203,6 +203,7 @@ fn cargo_doc_no_open_uses_manifest_for_aliases_counts_and_html() {
     assert!(normalized.contains("<nav>"), "{html}");
     assert!(normalized.contains("href=\"#functions-0\""), "{html}");
     assert!(normalized.contains("href=\"#not-exposed\""), "{html}");
+    assert!(html.contains("Use a scoped expression"), "{html}");
     assert!(
         normalized.contains("await@foo_bar.legacy_async()"),
         "{html}"

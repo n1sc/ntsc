@@ -1391,6 +1391,12 @@ fn rust_dep_archives(
     let manifest_path = project_dir.join("neutron.toml");
     let manifest = ntsc_cargo::manifest::Manifest::read(&manifest_path)
         .map_err(|e| CliError::Plain(e.to_string()))?;
+    let expressions = ntsc_codegen::emit::take_rust_expressions();
+    if manifest.rust_deps.is_empty() && !expressions.is_empty() {
+        return Err(CliError::Plain(
+            "declare the Rust expression dependency under [rust-deps]".into(),
+        ));
+    }
     if manifest.rust_deps.is_empty() {
         return Ok(ntsc_cargo::build::AdaptorArtifacts::default());
     }
@@ -1400,7 +1406,7 @@ fn rust_dep_archives(
     // `cmd_build` — before codegen, so the export manifests exist. This step
     // only compiles those generated crates into linkable archives; the cached
     // adaptors keep the whole build fast on rebuild.
-    ntsc_cargo::build::build_adaptors_with_native_links(&cache, project_dir, release)
+    ntsc_cargo::build::build_with_expressions(&cache, project_dir, release, &expressions)
         .map_err(|e| CliError::Plain(e.to_string()))
 }
 

@@ -205,7 +205,7 @@ fn manifest_summary(value: &serde_json::Value) -> String {
         .and_then(serde_json::Value::as_array)
         .map_or(0, Vec::len);
     format!(
-        "API: {} callable functions ({} synchronous, {} async), {} not exposed, {} callbacks",
+        "API: {} generated calls ({} synchronous, {} async), {} without a generated call, {} callbacks",
         typed,
         typed.saturating_sub(async_count),
         async_count,
@@ -568,8 +568,8 @@ fn format_export_html(v: &serde_json::Value, version: Option<&str>) -> String {
         sections.push_str("</section>");
     }
     if !unavailable.is_empty() {
-        navigation.push_str("<a href=\"#not-exposed\">Unavailable APIs</a>");
-        sections.push_str(&format!("<section data-api-section id=not-exposed><h2>Unavailable APIs</h2><details data-unavailable><summary>See {} entries and their reasons</summary>", unavailable.len()));
+        navigation.push_str("<a href=\"#not-exposed\">APIs without a generated call</a>");
+        sections.push_str(&format!("<section data-api-section id=not-exposed><h2>APIs without a generated call</h2><p>For public items enabled in this build, choose concrete Rust arguments at the call site. Use a scoped expression for borrowed values or custom macro syntax.</p><pre><code>@{}!(result_type, r\"dep::path(...)\", inputs...)</code></pre><details data-unavailable><summary>See {} entries and their reasons</summary>", html_escape(&import_name), unavailable.len()));
         for f in unavailable {
             let path = f["path"].as_str().unwrap_or(text(f, "name"));
             sections.push_str(&format!(
@@ -586,7 +586,7 @@ fn format_export_html(v: &serde_json::Value, version: Option<&str>) -> String {
         sections.push_str("</details></section>");
     }
     if usable.is_empty() {
-        sections.insert_str(0, "<p>This build exposes no callable functions.</p>");
+        sections.insert_str(0, "<p>This build has no pregenerated function bridges.</p>");
     }
     let title = html_escape(module);
     let version = version

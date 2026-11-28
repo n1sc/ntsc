@@ -26,6 +26,7 @@ pub mod fetch;
 pub mod manifest;
 pub mod metadata;
 pub mod resolve;
+mod rust_expression;
 pub mod toolchain;
 
 use std::path::Path;

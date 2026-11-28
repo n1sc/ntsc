@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use crate::cache::CacheRoot;
 use crate::metadata::API_METADATA_SCHEMA_VERSION;
 use crate::{CargoError, CargoResult};
+use ntsc_ast::rust::RustExpression;
 
 /// Compile every adaptor under `<project>/.ntsc/` and return the
 /// static archives to link, one per adaptor crate.
@@ -36,6 +37,16 @@ pub fn build_adaptors_with_native_links(
     project_dir: &Path,
     release: bool,
 ) -> CargoResult<AdaptorArtifacts> {
+    build_with_expressions(cache, project_dir, release, &[])
+}
+
+/// Build one Cargo graph containing the requested expressions and the generated adaptors.
+pub fn build_with_expressions(
+    cache: &CacheRoot,
+    project_dir: &Path,
+    release: bool,
+    expressions: &[RustExpression],
+) -> CargoResult<AdaptorArtifacts> {
     let deps_dir = crate::cache::project_deps_dir(project_dir);
     if !deps_dir.is_dir() {
         return Ok(AdaptorArtifacts::default());
@@ -52,8 +63,20 @@ pub fn build_adaptors_with_native_links(
         .collect();
     entries.sort();
 
-    if entries.len() > 1 {
-        return build_adaptor_bundle(cache, &deps_dir, &entries, release);
+    for expression in expressions {
+        if !entries
+            .iter()
+            .filter_map(|dir| dir.file_name()?.to_str())
+            .any(|name| name.replace('-', "_") == expression.dependency.replace('-', "_"))
+        {
+            return Err(CargoError(format!(
+                "Rust expression requires a [rust-deps] entry for {}",
+                expression.dependency
+            )));
+        }
+    }
+    if entries.len() > 1 || !expressions.is_empty() {
+        return build_adaptor_bundle(cache, &deps_dir, &entries, release, expressions);
     }
 
     for adaptor in entries {
@@ -94,7 +117,7 @@ pub fn build_adaptors_with_native_links(
             let _ = std::fs::remove_file(&archive);
         }
 
-        run_cargo_build(&adaptor, &out_dir, release)?;
+        run_cargo_build(&adaptor, &out_dir, release, false)?;
         if !archive.is_file() {
             return Err(crate::CargoError(format!(
                 "cargo built `{name}` but no archive appeared at {}",
@@ -119,9 +142,10 @@ fn build_adaptor_bundle(
     deps_dir: &Path,
     adaptors: &[PathBuf],
     release: bool,
+    expressions: &[RustExpression],
 ) -> CargoResult<AdaptorArtifacts> {
-    let bundle = deps_dir.join(".bundle");
-    std::fs::create_dir_all(bundle.join("src"))?;
+    let mut scoped_sources = Vec::new();
+    let mut program = String::new();
     let mut dependencies = toml::Table::new();
     let mut patches = toml::Table::new();
     let mut source = String::from("#![deny(unsafe_code)]\n");
@@ -149,10 +173,28 @@ fn build_adaptor_bundle(
                 merge_bundle_dependency(&mut patches, key, value)?;
             }
         }
-        source.push_str(&format!(
-            "#[path = \"../../{name}/src/lib.rs\"]\nmod ntsc_bridge_{};\n",
-            name.replace('-', "_")
-        ));
+        let module = format!("ntsc_bridge_{}", name.replace('-', "_"));
+        let extra = crate::rust_expression::render(expressions, name, &mut program)?;
+        if extra.is_empty() {
+            source.push_str(&format!(
+                "#[path = \"../../{name}/src/lib.rs\"] mod {module};\n"
+            ));
+        } else {
+            let mut expanded = std::fs::read_to_string(adaptor.join("src/lib.rs"))?;
+            expanded.push_str(&extra);
+            inputs.push(format!("{module}\n{expanded}"));
+            scoped_sources.push((format!("{module}.rs"), expanded));
+            source.push_str(&format!("#[path = \"{module}.rs\"] mod {module};\n"));
+            let normalized = name.replace('-', "_");
+            if expressions.iter().any(|e| {
+                e.dependency.replace('-', "_") == normalized
+                    && e.output == ntsc_ast::rust::RustType::Session
+            }) {
+                source.push_str(&format!(
+                    "pub(crate) use {module}::__NtscExchange as Exchange_{normalized};\n"
+                ));
+            }
+        }
     }
     // Every directly adapted package must also satisfy transitive edges from
     // crates.io; otherwise Cargo still creates distinct copies of its types.
@@ -171,7 +213,7 @@ fn build_adaptor_bundle(
             );
         }
     }
-    let manifest = toml::Table::from_iter([
+    let mut manifest = toml::Table::from_iter([
         (
             "package".into(),
             toml::Value::Table(toml::Table::from_iter([
@@ -202,19 +244,49 @@ fn build_adaptor_bundle(
     ]);
     let manifest_text =
         toml::to_string(&manifest).map_err(|error| CargoError(error.to_string()))?;
-    write_bundle_file(&bundle.join("Cargo.toml"), &manifest_text)?;
-    write_bundle_file(&bundle.join("src/lib.rs"), &source)?;
-    inputs.push(manifest_text);
-    inputs.push(compiler_identity()?);
     let profile = if release { "release" } else { "debug" };
     let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
-    let key = stable_cache_key("bundle", "1", &target, profile, &inputs);
+    let graph = [manifest_text, compiler_identity()?];
+    let key = stable_cache_key("bundle", "1", &target, profile, &graph);
     let out_dir = cache
         .build_dir()
         .join("bundle")
         .join(format!("{target}-{key}"));
-    run_cargo_build(&bundle, &out_dir, release)?;
-    let archive = out_dir.join(profile).join(staticlib_name("bundle"));
+    // Reuse the Cargo build of the dependency graph on edits to Neutron source.
+    // Each specialization gets its own final archive so concurrent links cannot
+    // pick up a different program's function bodies.
+    let name = if expressions.is_empty() {
+        "bundle".to_string()
+    } else {
+        inputs.push(program.clone());
+        scoped_sources.push(("program.rs".into(), program));
+        // The scoped program can call dependency APIs and the exchange API.
+        // Its modules cannot name the private adaptors or their ownership glue.
+        scoped_sources.push((
+            "bridges.rs".into(),
+            std::mem::replace(
+                &mut source,
+                "#![deny(unsafe_code)]\nmod bridges;\nmod program;\n".into(),
+            ),
+        ));
+        let digest = stable_cache_key("expressions", &key, &target, profile, &inputs);
+        format!("bundle-{digest}")
+    };
+    manifest
+        .get_mut("package")
+        .and_then(toml::Value::as_table_mut)
+        .unwrap()
+        .insert("name".into(), format!("ntsc-adaptor-{name}").into());
+    let manifest_text = toml::to_string(&manifest).map_err(|e| CargoError(e.to_string()))?;
+    let bundle = deps_dir.join(format!(".{name}"));
+    std::fs::create_dir_all(bundle.join("src"))?;
+    write_bundle_file(&bundle.join("Cargo.toml"), &manifest_text)?;
+    write_bundle_file(&bundle.join("src/lib.rs"), &source)?;
+    for (file, contents) in scoped_sources {
+        write_bundle_file(&bundle.join("src").join(file), &contents)?;
+    }
+    run_cargo_build(&bundle, &out_dir, release, !expressions.is_empty())?;
+    let archive = out_dir.join(profile).join(staticlib_name(&name));
     if !archive.is_file() {
         return Err(CargoError(format!(
             "cargo built the adaptor bundle but {} is missing",
@@ -237,8 +309,16 @@ fn write_bundle_file(path: &Path, content: &str) -> CargoResult<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    std::fs::write(path, content)?;
-    Ok(())
+    // A second compiler may build the same specialization concurrently.
+    // Publish complete files so its Cargo process cannot read a partial module.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), nonce));
+    let result = std::fs::write(&temp, content).and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result.map_err(Into::into)
 }
 
 fn merge_bundle_dependency(
@@ -495,7 +575,12 @@ fn read_adaptor_version(adaptor_dir: &Path) -> CargoResult<String> {
 /// each dependency finishes); on a pipe or in CI every line is streamed
 /// verbatim so logs stay complete. The output is always buffered: on failure
 /// the full log is returned in the error.
-fn run_cargo_build(adaptor_dir: &Path, out_dir: &Path, release: bool) -> CargoResult<()> {
+fn run_cargo_build(
+    adaptor_dir: &Path,
+    out_dir: &Path,
+    release: bool,
+    scoped: bool,
+) -> CargoResult<()> {
     let name = adaptor_dir
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -518,7 +603,14 @@ fn run_cargo_build(adaptor_dir: &Path, out_dir: &Path, release: bool) -> CargoRe
             // third-party code: cargo caps lints for registry dependencies,
             // but path dependencies do not get that treatment, so cap them
             // here to keep the build output quiet. Errors still surface.
-            .env("RUSTFLAGS", "--cap-lints allow -C debuginfo=0")
+            .env(
+                "RUSTFLAGS",
+                if scoped {
+                    "-A warnings -C debuginfo=0"
+                } else {
+                    "--cap-lints allow -C debuginfo=0"
+                },
+            )
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         if offline {

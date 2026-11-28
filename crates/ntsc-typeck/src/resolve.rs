@@ -78,8 +78,13 @@ impl TypeChecker {
 // the block's synthesized goroutine function; the list is deterministic
 // (sorted by name) and only contains variables of the enclosing function.
 std::thread_local! {
+    static CALLBACK_CAPTURES: std::cell::RefCell<HashMap<Span, Vec<String>>> = std::cell::RefCell::new(HashMap::new());
     static GO_CAPTURES: std::cell::RefCell<HashMap<usize, Vec<(String, Ty)>>> =
         std::cell::RefCell::new(HashMap::new());
+}
+
+pub fn callback_captures(span: Span) -> Vec<String> {
+    CALLBACK_CAPTURES.with_borrow(|m| m.get(&span).cloned().unwrap_or_default())
 }
 
 /// Returns the locals a `go { ... }` block captures, sorted by name.
@@ -213,6 +218,7 @@ fn needs_generic_preparation(statement: &Stmt) -> bool {
 }
 
 pub(crate) fn check_prepared_program(program: &Program) -> Result<(), Vec<TypeError>> {
+    CALLBACK_CAPTURES.with_borrow_mut(HashMap::clear);
     if let Err(errors) = resolve_program(program) {
         return Err(errors
             .into_iter()
@@ -296,6 +302,8 @@ struct TypeChecker {
     /// variable resolved at a shallower depth (but not the global scope)
     /// inside a lambda is a capture, which lambdas cannot perform.
     capture_bases: Vec<usize>,
+    inline_lambda_args: Vec<Span>,
+    active_callback: Option<(Span, usize)>,
 
     /// Declared members of every class in the program, by class name.
     classes: HashMap<String, ClassInfo>,
@@ -360,6 +368,8 @@ impl TypeChecker {
             enums: HashMap::new(),
             consts: HashSet::new(),
             capture_bases: Vec::new(),
+            inline_lambda_args: Vec::new(),
+            active_callback: None,
             classes: HashMap::new(),
             const_eval: ConstEvaluator::new(),
         }
@@ -1995,6 +2005,30 @@ impl TypeChecker {
         depth > 0 && depth < *self.capture_bases.last().expect("checked non-empty")
     }
 
+    fn record_callback_capture(&self, name: &str, depth: usize, ty: &Ty) -> bool {
+        let Some((span, base)) = self.active_callback else {
+            return false;
+        };
+        if self.capture_bases.last() != Some(&base)
+            || self
+                .capture_bases
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(|parent| depth < *parent)
+            || !matches!(ty, Ty::Int | Ty::Float | Ty::Bool | Ty::String)
+        {
+            return false;
+        }
+        CALLBACK_CAPTURES.with_borrow_mut(|m| {
+            let names = m.entry(span).or_default();
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_owned());
+            }
+        });
+        true
+    }
+
     /// Reject annotations that store a view inside an owned container
     /// (`array[view T]`, `option[view T]`, `shared view T`), which would
     /// require the container to own a borrow it cannot enforce.
@@ -2375,7 +2409,9 @@ impl TypeChecker {
                 let lex = name.lexeme().trim_start_matches('@');
                 match self.symbols.lookup_depth(lex) {
                     Some((depth, ty)) => {
-                        if self.is_captured(lex, depth) {
+                        if self.is_captured(lex, depth)
+                            && !self.record_callback_capture(lex, depth, ty)
+                        {
                             self.errors.push(TypeError {
                                 code: None,
                                 help: None,
@@ -2448,7 +2484,10 @@ impl TypeChecker {
                     });
                 }
                 if let Some((depth, declared)) = self.symbols.lookup_depth(name.lexeme()) {
-                    if self.is_captured(name.lexeme(), depth) {
+                    if self.is_captured(name.lexeme(), depth)
+                        && (matches!(declared, Ty::String)
+                            || !self.record_callback_capture(name.lexeme(), depth, declared))
+                    {
                         self.errors.push(TypeError {
                             code: None,
                             help: None,
@@ -2579,6 +2618,10 @@ impl TypeChecker {
             } => {
                 self.symbols.push_scope();
                 self.capture_bases.push(self.symbols.depth());
+                let saved_callback = self.active_callback.take();
+                if self.inline_lambda_args.contains(span) {
+                    self.active_callback = Some((*span, self.symbols.depth()));
+                }
                 let param_tys: Vec<Ty> = params
                     .iter()
                     .map(|p| self.resolve_annotation(p.type_annotation.as_ref()))
@@ -2614,6 +2657,7 @@ impl TypeChecker {
                         span: *span,
                     });
                 }
+                self.active_callback = saved_callback;
                 self.async_depth = saved_async_depth;
                 self.current_return_type = saved_return;
                 self.capture_bases.pop();
@@ -3859,6 +3903,42 @@ impl TypeChecker {
     }
 
     fn check_call(&mut self, callee: &Expr, arguments: &[Expr]) -> Option<Ty> {
+        let saved = std::mem::take(&mut self.inline_lambda_args);
+        // Rust method signatures are loaded during codegen, which confirms
+        // the exact callback position against the generated export manifest.
+        if matches!(callee, Expr::Member { .. })
+            || matches!(callee, Expr::Variable { name } if matches!(self.symbols.lookup(name.lexeme().trim_start_matches('@')), Some(Ty::Any)))
+        {
+            self.inline_lambda_args
+                .extend(arguments.iter().filter_map(|expr| match expr {
+                    Expr::Lambda { span, .. } => Some(*span),
+                    _ => None,
+                }));
+        }
+        let result = self.check_call_inner(callee, arguments);
+        self.inline_lambda_args = saved;
+        result
+    }
+
+    fn check_call_inner(&mut self, callee: &Expr, arguments: &[Expr]) -> Option<Ty> {
+        if let Expr::Member { object, property } = callee
+            && let Some(output) = ntsc_ast::rust::RustType::from_member(property.lexeme())
+        {
+            use ntsc_ast::rust::RustType;
+            self.check_expression(object);
+            for input in &arguments[1..] {
+                self.check_expression(input);
+            }
+            return Some(match output {
+                RustType::Int => Ty::Int,
+                RustType::Float => Ty::Float,
+                RustType::Bool => Ty::Bool,
+                RustType::String => Ty::String,
+                RustType::Bytes => Ty::Array(Box::new(Ty::Int)),
+                RustType::Void => Ty::Void,
+                RustType::Session => Ty::Any,
+            });
+        }
         if let Some(value_ty) = self.check_enum_construction(callee, arguments) {
             return Some(value_ty);
         }
@@ -4264,7 +4344,12 @@ impl TypeChecker {
                 }
                 Some(*return_type)
             }
-            Some(Ty::Any) => Some(Ty::Any),
+            Some(Ty::Any) => {
+                for argument in arguments {
+                    self.check_expression(argument);
+                }
+                Some(Ty::Any)
+            }
             Some(Ty::Class(class_name)) => {
                 // Class constructor call: `ClassName(...)`.
                 for argument in arguments {

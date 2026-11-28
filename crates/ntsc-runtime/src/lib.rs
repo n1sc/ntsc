@@ -1055,8 +1055,37 @@ pub extern "C" fn ntsc_callback_i64_register(function: IntCallback) -> i64 {
     })
 }
 
+type ScopedCallback = extern "C" fn(i64, *mut std::ffi::c_void) -> i64;
+thread_local! {
+    static SCOPED_CALLBACKS: std::cell::RefCell<std::collections::HashMap<i64, (ScopedCallback, *mut std::ffi::c_void)>> = Default::default();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ntsc_callback_i64_scope(
+    function: ScopedCallback,
+    env: *mut std::ffi::c_void,
+) -> i64 {
+    static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+    let key = NEXT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    SCOPED_CALLBACKS.with_borrow_mut(|entries| entries.insert(key, (function, env)));
+    key
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ntsc_callback_i64_end(key: i64) {
+    SCOPED_CALLBACKS.with_borrow_mut(|entries| entries.remove(&key));
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn ntsc_callback_i64_invoke(key: i64, value: i64) -> i64 {
+    if key < 0 {
+        // Release the registry borrow before invoking Neutron: callbacks may reenter Rust.
+        return match SCOPED_CALLBACKS.with_borrow(|entries| entries.get(&key).copied()) {
+            Some((callback, env)) if ntsc_exception_pending() == 0 => callback(value, env),
+            Some(_) => 0,
+            None => ntsc_throw(registry::put_string("expired Rust callback".to_owned())),
+        };
+    }
     let callback = usize::try_from(key)
         .ok()
         .and_then(|i| i.checked_sub(1))

@@ -57,6 +57,16 @@ a compiler-derived API inventory in the default source scan. Generated
 expands the selected dependency before classification, including procedural
 macro outputs. The adaptor still checks which expanded signatures fit its ABI.
 
+### Call-site specialization
+
+An explicit result type on a Rust call or macro invocation requests an
+on-demand bridge. Scoped Rust expressions and sessions use the same Cargo
+graph. The program sources and generated ABI wrappers live in separate Rust
+modules under `.ntsc/.bundle-<digest>/src/`. The digest identifies the
+specialized archive. Cargo reuses dependency builds across specializations.
+Manifest coverage counts the pregenerated API. See the
+[call syntax and ownership rules](../guide/rust-adaptors.md#rust-expressions-and-borrows).
+
 ## Performance goals
 
 Autogen must be fast both on a cold dependency and during ordinary edits:

@@ -484,7 +484,10 @@ pub(crate) fn emit_statement_in_function<'ctx>(
             }
         }
         Stmt::Unsafe { body } => {
-            emit_statement_in_function(fn_ctx, body)?;
+            fn_ctx.unsafe_depth += 1;
+            let result = emit_statement_in_function(fn_ctx, body);
+            fn_ctx.unsafe_depth -= 1;
+            result?;
         }
         Stmt::Defer { statement, .. } => {
             if let Some(scope) = fn_ctx.defer_scopes.last_mut() {

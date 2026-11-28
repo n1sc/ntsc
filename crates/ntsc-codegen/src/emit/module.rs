@@ -30,6 +30,8 @@ pub fn emit_module(
 ) -> Result<(), crate::CodegenError> {
     let _guard = crate::context::CodegenLockGuard::acquire();
 
+    take_rust_expressions();
+
     // Release builds wrap on overflow like C and Go; debug builds keep the
     // catchable exception so a mistake surfaces where it happens.
     OVERFLOW_POLICY.with(|policy| {

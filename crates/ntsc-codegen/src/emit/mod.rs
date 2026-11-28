@@ -514,6 +514,16 @@ pub(crate) fn rust_path_name(crate_name: &str, path: &str) -> Option<String> {
 /// The declared return label of `crate_name.fn_name`, if a manifest was
 /// loaded.
 pub(crate) fn rust_return_label(crate_name: &str, fn_name: &str) -> Option<String> {
+    match fn_name {
+        name if ntsc_ast::rust::RustType::from_member(name)
+            == Some(ntsc_ast::rust::RustType::Session) =>
+        {
+            return Some("object[#RustSession]".into());
+        }
+        "#session.resume" => return Some("int".into()),
+        "#session.done" => return Some("bool".into()),
+        _ => {}
+    }
     RUST_RETURN_TYPES.with(|map| map.borrow().get(&table_key(crate_name, fn_name)).cloned())
 }
 
@@ -555,6 +565,13 @@ pub(crate) fn rust_method(
     type_path: &str,
     method: &str,
 ) -> Option<(String, String)> {
+    if type_path == "#RustSession" {
+        return match method {
+            "resume" => Some(("#session.resume".into(), "int".into())),
+            "done" => Some(("#session.done".into(), "bool".into())),
+            _ => None,
+        };
+    }
     RUST_METHODS.with(|map| {
         map.borrow()
             .get(&(
@@ -1056,6 +1073,9 @@ pub(crate) struct FunctionContext<'ctx, 'm> {
 
     /// Deferred statements for each open block, innermost last. A block pushes
     /// an entry on entry and drains it on every way out.
+    unsafe_depth: usize,
+    allowed_callbacks: Vec<ntsc_ast::span::Span>,
+    callback_envs: HashMap<PointerValue<'ctx>, PointerValue<'ctx>>,
     defer_scopes: Vec<Vec<Stmt>>,
 
     /// `defer_scopes.len()` at each enclosing loop, innermost last, so
@@ -1183,6 +1203,9 @@ impl<'ctx, 'm> FunctionContext<'ctx, 'm> {
             continue_targets: Vec::new(),
             loop_owned_slots: Vec::new(),
             loop_outer_names: Vec::new(),
+            unsafe_depth: 0,
+            allowed_callbacks: Vec::new(),
+            callback_envs: HashMap::new(),
             defer_scopes: Vec::new(),
             loop_defer_depths: Vec::new(),
             exception_targets: Vec::new(),
@@ -1698,8 +1721,10 @@ pub(crate) use literal::*;
 pub(crate) use lookup::*;
 pub(crate) use member::*;
 pub use module::emit_module;
+mod rust_expression;
 pub(crate) use result_cell::*;
 pub(crate) use runtime::*;
+pub use rust_expression::take_rust_expressions;
 pub(crate) use stmt::*;
 pub(crate) use typing::*;
 
