@@ -829,7 +829,7 @@ pub fn emit_adaptor_from_source(
 /// output changes in a way that `API_METADATA_SCHEMA_VERSION` does not already
 /// capture — new marshalling rules, bridge templates, or type-tag encodings —
 /// so adaptors cached by the previous generator are re-emitted.
-pub const ADAPTOR_EMIT_REVISION: u32 = 14;
+pub const ADAPTOR_EMIT_REVISION: u32 = 15;
 
 /// FNV-1a fingerprint of every input that shapes a generated adaptor: the
 /// crate's identity and resolved features, a digest of its source tree (so an

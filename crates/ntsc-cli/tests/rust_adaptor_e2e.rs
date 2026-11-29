@@ -791,10 +791,10 @@ fn scoped_rust_expressions_and_sessions_run_through_the_cli() {
             var string repeated = @api.repeat!["xy"; 2]
             say(repeated)
             var int key = @api.keyed!(tokens: r"[total => arg0], @twice", visits_input())
-            say(key)
+            say("" + key)
             var int visits = 0
             @api.signal(fun() { visits = visits + 1 })
-            say(visits)
+            say("" + visits)
             @api.signal(fun() {})
             @api.save(product)
             say(@api.fire())

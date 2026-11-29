@@ -123,7 +123,9 @@ pub(crate) fn read(
     let (package, features) = artifact.ok_or_else(missing)?;
     let script = scripts.get(&package).ok_or_else(missing)?;
     Ok(BuildOutput {
-        directory: PathBuf::from(script["out_dir"].as_str().ok_or_else(missing)?),
+        // Included files are canonicalized before checking containment. Cargo's
+        // OUT_DIR may use a symlinked temp directory, e.g. /var on macOS.
+        directory: Path::new(script["out_dir"].as_str().ok_or_else(missing)?).canonicalize()?,
         features,
         cfgs: strings(&script["cfgs"]),
     })
