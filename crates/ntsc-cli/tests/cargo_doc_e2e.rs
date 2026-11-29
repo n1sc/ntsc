@@ -60,6 +60,11 @@ fn run_doc(
     marker: &Path,
     args: &[&str],
 ) -> Output {
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(fake_bin.to_owned()).chain(std::env::split_paths(&inherited_path)),
+    )
+    .unwrap();
     Command::new(env!("CARGO_BIN_EXE_ntsc"))
         .args(["cargo", "doc"])
         .args(args)
@@ -67,7 +72,7 @@ fn run_doc(
         .env("NTSC_CARGO_HOME", cache_home)
         .env("CARGO_HOME", cargo_home)
         .env("HOME", root.join("home"))
-        .env("PATH", fake_bin)
+        .env("PATH", path)
         .env("NTSC_TEST_OPENER_MARKER", marker)
         .env("NO_COLOR", "1")
         .output()
@@ -77,7 +82,8 @@ fn run_doc(
 fn assert_success(output: &Output) -> String {
     assert!(
         output.status.success(),
-        "{}",
+        "{}: {}",
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).into_owned()

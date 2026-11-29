@@ -150,9 +150,6 @@ pub extern "C" fn ntsc_runtime_shutdown(report: i8) {
 /// diagnostics. Values created entirely inside the runtime remain unmarked.
 #[unsafe(no_mangle)]
 pub extern "C" fn ntsc_leak_mark(id: i64, line: i64, column: i64) {
-    if std::env::var_os("NTSC_FIXTURE_TRACE").is_some() {
-        eprintln!("fixture mark {id} at {line}:{column}");
-    }
     registry::mark_leak_site(id, line, column);
 }
 
@@ -240,9 +237,6 @@ pub extern "C" fn ntsc_string_equals(a: i64, b: i64) -> i8 {
 pub extern "C" fn ntsc_string_drop(id: i64) {
     if id == NULL {
         return;
-    }
-    if std::env::var_os("NTSC_FIXTURE_TRACE").is_some() {
-        eprintln!("fixture drop {id} {:?}", registry::get_string(id));
     }
     if registry::take_string(id).is_none() && !registry::is_registered(id) {
         eprintln!("error[NTSC-R0001]: invalid drop of `string` handle {id}");

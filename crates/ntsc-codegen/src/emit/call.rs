@@ -155,12 +155,9 @@ fn lower_rust_call_result<'ctx>(
         Some("int" | "result[int]") => Ty::Int,
         Some("float" | "result[float]") => Ty::Float,
         Some("void") => Ty::Void,
-        Some(label) if label.starts_with("object[") || label.starts_with("result[object[") => {
-            Ty::String
-        }
-        // `option[object[T]]`: a registry handle, or the null handle for
-        // `None` — opaque to the type system, checked against 0.
-        Some(label) if label.starts_with("option[object[") => Ty::Any,
+        // Tracked slots release these handles through the object registry.
+        // Giving them string ownership would schedule a second drop on scope exit.
+        Some(label) if rust_object_label_type(label).is_some() => Ty::Any,
         Some(label) if matches!(label, "option[int]" | "option[bool]" | "option[float]") => {
             super::rust_option_scalar_ty(label)
                 .map(|inner| Ty::Option(Box::new(inner)))
