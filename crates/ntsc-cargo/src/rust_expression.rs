@@ -29,13 +29,25 @@ pub(crate) fn render(
     {
         let symbol = expr.symbol(index);
         // Check the entire literal, including delimiters, before inserting it in a function.
-        syn::parse_str::<syn::Expr>(&expr.source).map_err(|e| {
+        let parsed = syn::parse_str::<syn::Expr>(&expr.source).map_err(|e| {
             CargoError(format!(
                 "@{name}! Rust expression {}: {e}\n{}",
                 index + 1,
                 expr.source
             ))
         })?;
+        if expr.direct_call {
+            let direct = match &parsed {
+                syn::Expr::Macro(_) => true,
+                syn::Expr::Call(call) => matches!(&*call.func, syn::Expr::Path(_)),
+                _ => false,
+            };
+            if !direct {
+                return Err(CargoError(format!(
+                    "@{name} direct call must contain one Rust invocation"
+                )));
+            }
+        }
         let lint = if expr.allow_unsafe { "allow" } else { "forbid" };
         let mut params = Vec::new();
         let mut converted = Vec::new();

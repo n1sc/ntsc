@@ -133,16 +133,15 @@ Method returns of byte arrays retain their existing `array[int]` labels;
 fixed-byte public field getters use the existing `bytes` label.
 
 A synchronous method with a borrowed receiver and a direct `&Self` or
-`&mut Self` return uses the existing `object[T]` label. The emitter records
-the receiver pointer before the call and checks the returned pointer against
-it. A match retains the receiver's existing handle; a mismatch raises an
-exception. The borrow guard is released on success and unwinding, and no
-borrowed pointer is registered as an owned allocation. Associated functions,
-owned receivers, and native async borrowed returns are excluded.
+`&mut Self` return uses the existing `object[T]` label. When the receiver
+is the sole possible source, returning the receiver itself retains its existing handle. Returning a different object of the same
+type creates a projection when the object implements `Send + Sync + 'static`.
+Signatures with temporary inputs that might back the result can return the
+receiver by identity. A different address raises an exception in that case.
 
 A method returning a reference to a different concrete object can produce a
-projected handle. A free function with one borrowed object argument can do the
-same. A projected handle keeps its source borrow alive, including through
+projected handle. Free functions can also project from borrowed object
+arguments. The projected handle holds all possible source borrows, including through
 `Option` and `Result` returns. A read-only projection permits shared access.
 A mutable projection holds the source exclusively until its last release.
 Moving a projected value out of the registry fails. The registry releases

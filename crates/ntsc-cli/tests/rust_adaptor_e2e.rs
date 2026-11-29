@@ -321,7 +321,10 @@ fn fixed_bytes_and_fluent_receivers_preserve_ownership_and_fail_closed() {
             say(@boundary.Builder_checksum(builder))
             builder = builder.update("ijkl")
             builder.update("ijkl")
-            try { @boundary.Builder_other(builder) } catch (err) { say("other rejected") }
+            {
+                var int other = @boundary.Builder_other(builder)
+                say(@boundary.Builder_checksum(other))
+            }
             try { @boundary.Builder_update(builder, "x") } catch (err) { say("short rejected") }
             try { @boundary.Builder_new("abcde") } catch (err) { say("long rejected") }
             try { @boundary.Builder_checksum(0) } catch (err) { say("null rejected") }
@@ -384,7 +387,7 @@ fn fixed_bytes_and_fluent_receivers_preserve_ownership_and_fail_closed() {
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "410\n426\nother rejected\nshort rejected\nlong rejected\nnull rejected\npanic caught\n409\n409\nalias rejected\n442\nqrst\n4\n113\n4\n9234\n0\nhello!\nHELLO!\n2\n1\n"
+        "410\n426\n0\nshort rejected\nlong rejected\nnull rejected\npanic caught\n409\n409\nalias rejected\n442\nqrst\n4\n113\n4\n9234\n0\nhello!\nHELLO!\n2\n1\n"
     );
     assert!(!stderr.contains("memory leak detected"), "{stderr}");
 }
@@ -513,7 +516,8 @@ fn scalar_bridges_work_from_neutron_in_direct_and_awaited_calls() {
             var int async_item = await @scalar_api.EXAMPLE_async()
             say(@scalar_api.Item_fmt(async_item))
             var int x = -9
-            var int worker_sum = await @scalar_api.on_worker_async(fun(int a, int b) -> int { return a + b })
+            var int delta = 1
+            var int worker_sum = await @scalar_api.on_worker_async(fun(int a, int b) -> int { return a + b + delta })
             say("" + worker_sum)
             var int inferred = await @scalar_api.second_async(5, x)
             say("" + inferred)
@@ -537,7 +541,7 @@ fn scalar_bridges_work_from_neutron_in_direct_and_awaited_calls() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
-    assert!(stdout.ends_with("17\n7\n20\n32\n31\n-12\ngeneric bool\ngeneric string\n-1.5\nitem 42\n2a\nstart text bytes\nrendered\nwrite error\ntuple overflow\nconstant overflow\nitem 42\nitem 42\n42\n-9\n128578\ninvalid scalar\nout of range\n-41\n-2.5\nenabled\nerror\noverflow\nasync integer\nasync float\nasync enabled\n"), "{stdout}");
+    assert!(stdout.ends_with("17\n7\n20\n32\n31\n-12\ngeneric bool\ngeneric string\n-1.5\nitem 42\n2a\nstart text bytes\nrendered\nwrite error\ntuple overflow\nconstant overflow\nitem 42\nitem 42\n43\n-9\n128578\ninvalid scalar\nout of range\n-41\n-2.5\nenabled\nerror\noverflow\nasync integer\nasync float\nasync enabled\n"), "{stdout}");
     assert!(!stderr.contains("memory leak detected"), "{stderr}");
 
     let refreshed = run_with(
@@ -689,6 +693,8 @@ fn scoped_rust_expressions_and_sessions_run_through_the_cli() {
         r#"
         #[macro_export]
         macro_rules! repeat { ($x:expr; $n:expr) => { ($x).repeat($n) }; }
+        #[macro_export]
+        macro_rules! keyed { ([total => $n:expr], @twice) => { $n + $n }; }
         pub fn size<const N: usize>() -> i64 { N as i64 }
         #[macro_export]
         macro_rules! label { ($fmt:literal, $value:expr) => { format!($fmt, $value) }; }
@@ -714,6 +720,18 @@ fn scoped_rust_expressions_and_sessions_run_through_the_cli() {
             pub fn number(&self) -> i64 { self.0 }
             pub fn set(&mut self, number: i64) { self.0 = number; }
         }
+        pub struct Counter(std::cell::Cell<i64>);
+        impl Counter {
+            pub fn new() -> Self { Self(std::cell::Cell::new(8)) }
+            pub fn identity(&self) -> &Self { self }
+            pub fn read(&self) -> i64 { self.0.get() }
+        }
+        pub struct Node(i64, Option<Box<Node>>);
+        impl Node {
+            pub fn tree() -> Self { Self(1, Some(Box::new(Self(2, None)))) }
+            pub fn child(&self) -> &Self { self.1.as_deref().unwrap_or(self) }
+            pub fn number(&self) -> i64 { self.0 }
+        }
         pub struct Document(Page);
         impl Document {
             pub fn new() -> Self { Self(Page(7)) }
@@ -721,6 +739,9 @@ fn scoped_rust_expressions_and_sessions_run_through_the_cli() {
             pub fn edit(&mut self) -> &mut Page { &mut self.0 }
             pub fn lookup(&self, yes: bool) -> Option<&Page> { yes.then_some(&self.0) }
             pub fn checked(&self) -> Result<&Page, ()> { Ok(&self.0) }
+        }
+        pub fn choose<'a>(right: bool, a: &'a Document, b: &'a Document) -> &'a Page {
+            if right { &b.0 } else { &a.0 }
         }
         pub fn first_page(doc: &Document) -> &Page { &doc.0 }
         pub struct Book(String);
@@ -752,7 +773,14 @@ fn scoped_rust_expressions_and_sessions_run_through_the_cli() {
     };
     let program = r##"
         use @scope_api as api
+        fun visits_input() -> int { say("once"); return 3 }
         fun product(int a, int b) -> int { return a * b }
+        fun remember() {
+            var string prefix = "saved"
+            var int bias = 5
+            @api.save(fun(int a, int b) -> int { say(prefix); return a + b + bias })
+            bias = 99
+        }
         fun width_of() -> int { return @api.size::<{ 1 << 9 }>() }
         fun main() {
             var int width = width_of()
@@ -762,11 +790,15 @@ fn scoped_rust_expressions_and_sessions_run_through_the_cli() {
             @api.label!("discard {}", 0)
             var string repeated = @api.repeat!["xy"; 2]
             say(repeated)
+            var int key = @api.keyed!(tokens: r"[total => arg0], @twice", visits_input())
+            say(key)
             var int visits = 0
             @api.signal(fun() { visits = visits + 1 })
             say(visits)
             @api.signal(fun() {})
             @api.save(product)
+            say(@api.fire())
+            remember()
             say(@api.fire())
             var string suffix = "!"
             say(@api.mixed(fun(string text, float f, bool yes) -> string {
@@ -789,6 +821,17 @@ fn scoped_rust_expressions_and_sessions_run_through_the_cli() {
             say(checked.number())
             var first = @api.first_page(doc)
             say(first.number())
+            var counter = @api.Counter_new()
+            var same = @api.Counter_identity(counter)
+            say(@api.Counter_read(same))
+            var tree = @api.Node_tree()
+            var branch = @api.Node_child(tree)
+            say(@api.Node_number(branch))
+            var other = @api.Document_new()
+            var chosen = @api.choose(true, doc, other)
+            say(chosen.number())
+            var duplicated = @api.choose(false, doc, doc)
+            say(duplicated.number())
             say(@api.smaller(23, 17))
             unsafe { say("" + @api.promised(41) as int) }
             var array[int] raw = @api!(bytes, r"vec![255, 0]")
@@ -828,7 +871,7 @@ fn scoped_rust_expressions_and_sessions_run_through_the_cli() {
         assert!(output.status.success(), "{stdout}\n{stderr}");
         assert!(
             stdout.ends_with(&format!(
-                "{}\nsize 513\nxyxy\n1\n36\nmix!\nordered\nscaled\n9\n9\n9\n9\n17\n42\n255\nabab!\ncallback\ncallback\n8\n5\nowned\n5\n111\n2\n65\n68\ndone\nclosed\n42\n",
+                "{}\nsize 513\nxyxy\nonce\n6\n1\n36\nsaved\n20\nmix!\nordered\nscaled\n9\n9\n9\n9\n8\n2\n7\n9\n17\n42\n255\nabab!\ncallback\ncallback\n8\n5\nowned\n5\n111\n2\n65\n68\ndone\nclosed\n42\n",
                 1 << shift
             )),
             "{stdout}"
@@ -836,10 +879,6 @@ fn scoped_rust_expressions_and_sessions_run_through_the_cli() {
         assert!(!stderr.contains("memory leak detected"), "{stderr}");
     }
     for (source, diagnostic) in [
-        (
-            "var int off = 1; @scope_api.save(fun(int a, int b) -> int { return a + b + off })",
-            "noncapturing lambda",
-        ),
         ("var x = @scope_api.size::<3>()", "use a typed binding"),
         (
             "var int x = 1 + @scope_api.size::<3>()",

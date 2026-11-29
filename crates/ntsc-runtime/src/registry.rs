@@ -1912,10 +1912,9 @@ pub(crate) type SharedObjectDrop = extern "C" fn(*mut std::ffi::c_void);
 
 enum SharedObjectStorage {
     Owned(SharedObjectDrop),
-    /// Owns one existing borrow of the parent, including its exclusive lock when set.
+    /// Owns each source borrow, including any exclusive locks.
     Projection {
-        parent: i64,
-        exclusive: bool,
+        parents: Vec<(i64, bool)>,
         writable: bool,
     },
 }
@@ -2015,18 +2014,42 @@ pub(crate) fn shared_object_project(
     exclusive: bool,
     writable: bool,
 ) -> i64 {
-    if ptr.is_null() || tag == 0 || (writable && !exclusive) {
+    shared_object_project_many(vec![(parent, exclusive)], ptr, tag, writable)
+}
+
+/// Adopt every source borrow together. Inputs may alias through shared borrows,
+/// in which case each occurrence transfers its own reference.
+pub(crate) fn shared_object_project_many(
+    parents: Vec<(i64, bool)>,
+    ptr: *mut std::ffi::c_void,
+    tag: u64,
+    writable: bool,
+) -> i64 {
+    if ptr.is_null() || tag == 0 || parents.is_empty() || (writable && !parents.iter().any(|p| p.1))
+    {
         return NULL;
     }
-    {
-        let mut guard = shard_lock(parent);
-        let Some(Handle::SharedObject(owner)) = guard.get_mut(&parent) else {
-            return NULL;
+    for (index, &(parent, exclusive)) in parents.iter().enumerate() {
+        let valid = {
+            let mut guard = shard_lock(parent);
+            match guard.get_mut(&parent) {
+                Some(Handle::SharedObject(owner))
+                    if owner.exclusive_borrow == exclusive && owner.projections < owner.refs =>
+                {
+                    owner.projections += 1;
+                    true
+                }
+                _ => false,
+            }
         };
-        if owner.exclusive_borrow != exclusive {
+        if !valid {
+            for &(previous, _) in &parents[..index] {
+                if let Some(Handle::SharedObject(owner)) = shard_lock(previous).get_mut(&previous) {
+                    owner.projections -= 1;
+                }
+            }
             return NULL;
         }
-        owner.projections += 1;
     }
     insert(Handle::SharedObject(SharedObjectData {
         ptr,
@@ -2034,11 +2057,7 @@ pub(crate) fn shared_object_project(
         refs: 1,
         exclusive_borrow: false,
         projections: 0,
-        storage: SharedObjectStorage::Projection {
-            parent,
-            exclusive,
-            writable,
-        },
+        storage: SharedObjectStorage::Projection { parents, writable },
     }))
 }
 
@@ -2130,16 +2149,17 @@ pub(crate) fn shared_object_take(id: i64, tag: u64) -> *mut std::ffi::c_void {
 /// Release one reference to the shared object behind `id`. At zero the
 /// entry is removed and its drop glue runs exactly once. Null, unknown,
 /// and wrong-kind handles are no-ops.
-pub(crate) fn shared_object_release(mut id: i64) {
-    // Release a chain of receiver borrows iteratively, holding just one shard at a time.
-    let mut parent_borrow = None;
-    while id != NULL {
+pub(crate) fn shared_object_release(id: i64) {
+    // Release source borrows iteratively, holding just one shard at a time.
+    let mut pending = Vec::new();
+    let mut current = Some((id, None));
+    while let Some((id, parent_borrow)) = current.take().or_else(|| pending.pop()) {
         let object = {
             let mut guard = shard_lock(id);
             let Some(Handle::SharedObject(object)) = guard.get_mut(&id) else {
-                return;
+                continue;
             };
-            if let Some(exclusive) = parent_borrow.take() {
+            if let Some(exclusive) = parent_borrow {
                 object.projections -= 1;
                 if exclusive {
                     object.exclusive_borrow = false;
@@ -2147,7 +2167,7 @@ pub(crate) fn shared_object_release(mut id: i64) {
             }
             object.refs -= 1;
             if object.refs > 0 {
-                return;
+                continue;
             }
             let Some(Handle::SharedObject(object)) = guard.remove(&id) else {
                 unreachable!()
@@ -2159,13 +2179,13 @@ pub(crate) fn shared_object_release(mut id: i64) {
         match object.storage {
             SharedObjectStorage::Owned(drop_fn) => {
                 drop_fn(object.ptr);
-                return;
             }
-            SharedObjectStorage::Projection {
-                parent, exclusive, ..
-            } => {
-                id = parent;
-                parent_borrow = Some(exclusive);
+            SharedObjectStorage::Projection { parents, .. } => {
+                let mut parents = parents
+                    .into_iter()
+                    .map(|(id, exclusive)| (id, Some(exclusive)));
+                current = parents.next();
+                pending.extend(parents);
             }
         }
     }
@@ -2825,6 +2845,40 @@ mod tests {
         assert!(!is_registered(owner));
         assert!(!is_registered(child));
         assert!(!is_registered(nested));
+    }
+
+    #[test]
+    fn projection_transfers_duplicate_sources_and_rolls_back_partial_failure() {
+        let tag = shared_object_tag("projection/shared/String");
+        let a = share_object_test("first", tag);
+        let b = share_object_test("second", tag);
+        let ptr_a = shared_object_borrow(a, tag);
+        assert_eq!(
+            shared_object_project_many(vec![(a, false), (NULL, false)], ptr_a, tag, false),
+            NULL
+        );
+        shared_object_release(a);
+        let exclusive = shared_object_borrow_mut(a, tag);
+        assert!(!exclusive.is_null());
+        shared_object_release_mut(a);
+
+        let _a1 = shared_object_borrow(a, tag);
+        let _a2 = shared_object_borrow(a, tag);
+        let ptr_b = shared_object_borrow(b, tag);
+        let child =
+            shared_object_project_many(vec![(a, false), (b, false), (a, false)], ptr_b, tag, false);
+        assert_ne!(child, NULL);
+        shared_object_release(a);
+        shared_object_release(b);
+        assert!(is_registered(a));
+        assert!(is_registered(b));
+        let ptr = shared_object_borrow(child, tag);
+        assert_eq!(read_test(ptr), "second");
+        shared_object_release(child);
+        shared_object_release(child);
+        assert!(!is_registered(a));
+        assert!(!is_registered(b));
+        assert!(!is_registered(child));
     }
 
     #[test]

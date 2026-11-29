@@ -956,13 +956,14 @@ fn emit_lambda<'ctx>(
         .context
         .struct_type(&vec![ptr_ty.into(); captures.len()], false);
     let mut captured_slots = Vec::new();
+    let mut capture_layout = String::new();
     let mut environment = None;
     let fn_ty = if captures.is_empty() {
         normal_ty
     } else {
         if !fn_ctx.allowed_callbacks.contains(&span) {
             return Err(crate::CodegenError::LLVMError(
-                "capturing lambda requires a synchronous Rust callback parameter".into(),
+                "capturing lambda requires a Rust callback parameter".into(),
             ));
         }
         let env = fn_ctx.alloca_llvm("callback_environment", env_ty.into())?;
@@ -977,6 +978,13 @@ fn emit_lambda<'ctx>(
                     "unsupported callback capture `{name}` of type {ty}"
                 )));
             }
+            capture_layout.push(match ty {
+                Ty::Int => 'i',
+                Ty::Float => 'f',
+                Ty::Bool => 'b',
+                Ty::String => 's',
+                _ => unreachable!(),
+            });
             captured_slots.push((name, ty.clone()));
             let field = fn_ctx
                 .builder
@@ -1076,7 +1084,7 @@ fn emit_lambda<'ctx>(
 
     let ptr = function.as_global_value().as_pointer_value();
     if let Some(env) = environment {
-        fn_ctx.callback_envs.insert(ptr, env);
+        fn_ctx.callback_envs.insert(ptr, (env, capture_layout));
     }
     Ok(TypedValue::new(
         ptr.into(),

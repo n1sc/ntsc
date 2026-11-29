@@ -1112,7 +1112,7 @@ pub(crate) struct FunctionContext<'ctx, 'm> {
     /// an entry on entry and drains it on every way out.
     unsafe_depth: usize,
     allowed_callbacks: Vec<ntsc_ast::span::Span>,
-    callback_envs: HashMap<PointerValue<'ctx>, PointerValue<'ctx>>,
+    callback_envs: HashMap<PointerValue<'ctx>, (PointerValue<'ctx>, String)>,
     defer_scopes: Vec<Vec<Stmt>>,
 
     /// `defer_scopes.len()` at each enclosing loop, innermost last, so

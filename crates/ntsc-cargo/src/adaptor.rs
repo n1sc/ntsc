@@ -252,8 +252,16 @@ impl CallbackSignature {
                 .into(),
             );
         }
+        let (acquire, invoke_key) = if self.persistent {
+            (
+                format!("let {key}_lease = _NtscCallbackLease::retain({key}); "),
+                format!("{key}_lease.key()"),
+            )
+        } else {
+            (String::new(), key.to_owned())
+        };
         let mut closure = format!(
-            "move |{}| unsafe {{ {} let answer = ntsc_callback_i64_invoke({key}, frame); {} {output} }}",
+            "move |{}| unsafe {{ {} let answer = ntsc_callback_i64_invoke({invoke_key}, frame); {} {output} }}",
             params.join(", "),
             setup.join(" "),
             cleanup.join(" ")
@@ -261,7 +269,7 @@ impl CallbackSignature {
         if self.boxed {
             closure = format!("Box::new({closure})");
         }
-        format!("let mut {key} = {closure};")
+        format!("{acquire}let mut {key} = {closure};")
     }
 }
 
@@ -560,10 +568,11 @@ pub enum RetKind {
     /// A synchronous borrowed receiver returned by identity, retained as an
     /// owned handle. No reference to Rust storage crosses the boundary.
     SelfRef(ObjectType),
-    /// A child reference tied to the receiver. The registry holds its borrow until drop.
+    /// The registry holds all possible source borrows until the child is dropped.
     Projection {
         object: ObjectType,
-        exclusive: bool,
+        parents: Vec<(usize, bool)>,
+        receiver_identity: bool,
         writable: bool,
         container: ProjectionReturn,
     },
@@ -820,7 +829,7 @@ pub fn emit_adaptor_from_source(
 /// output changes in a way that `API_METADATA_SCHEMA_VERSION` does not already
 /// capture — new marshalling rules, bridge templates, or type-tag encodings —
 /// so adaptors cached by the previous generator are re-emitted.
-pub const ADAPTOR_EMIT_REVISION: u32 = 13;
+pub const ADAPTOR_EMIT_REVISION: u32 = 14;
 
 /// FNV-1a fingerprint of every input that shapes a generated adaptor: the
 /// crate's identity and resolved features, a digest of its source tree (so an
@@ -1483,16 +1492,18 @@ extern \"C\" {
     fn ntsc_exception_pending() -> i8;
     fn ntsc_exception_take_message() -> i64;
     fn ntsc_callback_i64_invoke(key: i64, value: i64) -> i64;
+    fn ntsc_callback_i64_retain(key: i64);
+    fn ntsc_callback_i64_end(key: i64);
     fn ntsc_async_scalar_pack(value: i64) -> i64;
     fn ntsc_print_f64(val: f64);
-    fn ntsc_async_op_new(work: extern \"C\" fn(i64) -> i64, arg: i64) -> i64;
+    fn ntsc_async_op_new_owned(work: extern \"C\" fn(i64) -> i64, arg: i64, cleanup: extern \"C\" fn(i64)) -> i64;
     fn ntsc_worker_will_block();
     fn ntsc_worker_did_unblock();
     fn ntsc_shared_object_tag(ptr: *const u8, len: i64) -> u64;
     fn ntsc_shared_object_tag_text(id: u64, out: *mut u8, cap: i64) -> i64;
     fn ntsc_shared_object_tag_of(handle: i64) -> u64;
     fn ntsc_shared_object_put(ptr: *mut std::ffi::c_void, drop_fn: Option<extern \"C\" fn(*mut std::ffi::c_void)>, tag: u64) -> i64;
-    fn ntsc_shared_object_project(parent: i64, ptr: *mut std::ffi::c_void, tag: u64, exclusive: bool, writable: bool) -> i64;
+    fn ntsc_shared_object_project_many(handles: *const i64, exclusive: *const u8, count: usize, ptr: *mut std::ffi::c_void, tag: u64, writable: bool) -> i64;
     fn ntsc_shared_object_borrow(handle: i64, tag: u64) -> *mut std::ffi::c_void;
     fn ntsc_shared_object_borrow_mut(handle: i64, tag: u64) -> *mut std::ffi::c_void;
     fn ntsc_shared_object_release_mut(handle: i64);
@@ -1580,21 +1591,32 @@ unsafe fn _ntsc_option_float_cell<T: Copy + Into<f64>>(value: Option<T>) -> i64 
     ptr as i64
 }
 
-fn _ntsc_async_args() -> &'static std::sync::Mutex<std::collections::HashMap<i64, Vec<i64>>> {
-    static ARGS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i64, Vec<i64>>>> = std::sync::OnceLock::new();
+struct _NtscCallbackLease(i64);
+impl _NtscCallbackLease {
+    #[allow(unsafe_code)]
+    fn retain(key: i64) -> Self { unsafe { ntsc_callback_i64_retain(key) }; Self(key) }
+    fn key(&self) -> i64 { self.0 }
+}
+impl Drop for _NtscCallbackLease {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) { unsafe { ntsc_callback_i64_end(self.0) }; }
+}
+
+type _NtscAsyncArgs = (Vec<i64>, Vec<_NtscCallbackLease>);
+fn _ntsc_async_args() -> &'static std::sync::Mutex<std::collections::HashMap<i64, _NtscAsyncArgs>> {
+    static ARGS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i64, _NtscAsyncArgs>>> = std::sync::OnceLock::new();
     ARGS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
-
-fn _ntsc_async_args_put(args: Vec<i64>) -> i64 {
+fn _ntsc_async_args_put(args: Vec<i64>, leases: Vec<_NtscCallbackLease>) -> i64 {
     static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    _ntsc_async_args().lock().unwrap_or_else(|p| p.into_inner()).insert(id, args);
+    _ntsc_async_args().lock().unwrap_or_else(|p| p.into_inner()).insert(id, (args, leases));
     id
 }
-
-fn _ntsc_async_args_take(id: i64) -> Vec<i64> {
+fn _ntsc_async_args_take(id: i64) -> _NtscAsyncArgs {
     _ntsc_async_args().lock().unwrap_or_else(|p| p.into_inner()).remove(&id).unwrap_or_default()
 }
+extern \"C\" fn _ntsc_async_args_drop(id: i64) { drop(_ntsc_async_args_take(id)); }
 
 fn _ntsc_block_on<F: std::future::Future>(future: F) -> F::Output {
     use std::sync::Arc;
@@ -1696,6 +1718,16 @@ unsafe fn _ntsc_tag(text: &str) -> u64 {
 
 // A projected value can be read through more than one shared handle. Its
 // concrete type must also be valid outside the generated method's stack frame.
+// Probe at the concrete call site. An identity-returning method on a Send-only
+// receiver can keep its existing handle even when a nested projection is unavailable.
+struct _NtscProjectionCandidate<T>(*mut T);
+trait _NtscProjectionPointer { fn checked_pointer(self) -> Option<*mut std::ffi::c_void>; }
+impl<T> _NtscProjectionPointer for &_NtscProjectionCandidate<T> {
+    fn checked_pointer(self) -> Option<*mut std::ffi::c_void> { None }
+}
+impl<T: Send + Sync + 'static> _NtscProjectionPointer for &&_NtscProjectionCandidate<T> {
+    fn checked_pointer(self) -> Option<*mut std::ffi::c_void> { Some(self.0.cast()) }
+}
 fn _ntsc_project_ptr<T: Send + Sync + 'static>(value: &T) -> *mut std::ffi::c_void {
     std::ptr::from_ref(value).cast_mut().cast()
 }
@@ -2210,7 +2242,13 @@ fn emit_callback_bridges(ctx: &EmitCtx<'_>, callbacks: &[CallbackBridge]) -> Str
 fn offload_alias(func: &Func) -> bool {
     !func.is_async
         && !func.is_field
-        && !matches!(func.ret, RetKind::Projection { .. })
+        && !matches!(
+            func.ret,
+            RetKind::Projection {
+                receiver_identity: false,
+                ..
+            }
+        )
         && !func.name.ends_with("_async")
         && !func.params.iter().any(|kind| {
             matches!(
@@ -2268,6 +2306,14 @@ fn async_bridge_fn(ctx: &EmitCtx<'_>, func: &Func) -> String {
         .map(|i| format!("a{i}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let leases = func
+        .params
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| is_function_callback(p))
+        .map(|(i, _)| format!("_NtscCallbackLease::retain(a{i})"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let unpack = (0..func.params.len())
         .map(|i| format!("let a{i} = args.get({i}).copied().unwrap_or(0);"))
         .collect::<Vec<_>>()
@@ -2278,7 +2324,7 @@ fn async_bridge_fn(ctx: &EmitCtx<'_>, func: &Func) -> String {
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn {public}_work(id: i64) -> i64 {{
-    let args = _ntsc_async_args_take(id);
+    let (args, _leases) = _ntsc_async_args_take(id);
     {unpack}
     // The panic barrier the sync core cannot always provide itself: a
     // taken-object call runs without one, and a panic must not unwind
@@ -2296,8 +2342,8 @@ pub extern "C" fn {public}_work(id: i64) -> i64 {{
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub extern "C" fn {public}({args}) -> i64 {{
-    let id = _ntsc_async_args_put(vec![{take}]);
-    unsafe {{ ntsc_async_op_new({public}_work, id) }}
+    let id = _ntsc_async_args_put(vec![{take}], vec![{leases}]);
+    unsafe {{ ntsc_async_op_new_owned({public}_work, id, _ntsc_async_args_drop) }}
 }}"#
     )
 }
@@ -2538,7 +2584,14 @@ fn bridge_fn(ctx: &EmitCtx<'_>, func: &Func, name: &str) -> String {
         }
     }
 
-    if matches!(func.ret, RetKind::SelfRef(_)) {
+    if matches!(
+        func.ret,
+        RetKind::SelfRef(_)
+            | RetKind::Projection {
+                receiver_identity: true,
+                ..
+            }
+    ) {
         arg_setup.push("let __ntsc_receiver_ptr = std::ptr::from_ref(&*a0_obj);".into());
     }
 
@@ -2789,14 +2842,30 @@ fn marshal_ret(ctx: &EmitCtx<'_>, ret: &RetKind, func_name: &str) -> String {
         ),
         RetKind::Object(path) => object_put(path, "result"),
         RetKind::ObjectClone(path) => object_put(path, "result.clone()"),
-        RetKind::Projection { object, exclusive, writable, container } => {
+        RetKind::Projection { object, parents, receiver_identity, writable, container } => {
             let tag = object_tag(ctx, object);
             let ty = object_wrapped_expr(ctx, object);
-            let pointer = if *writable { "_ntsc_project_mut_ptr" } else { "_ntsc_project_ptr" };
-            let project = format!(r#"{{ let ptr = {pointer}::<{ty}>(result);
-                let child = unsafe {{ ntsc_shared_object_project(a0, ptr, _ntsc_tag("{tag}"), {exclusive}, {writable}) }};
-                if child == 0 {{ unsafe {{ _ntsc_throw_text("could not retain the Rust receiver borrow") }} }}
-                else {{ std::mem::forget(_a0_borrow); child }} }}"#);
+            let pointer = if *receiver_identity {
+                let raw = if *writable { "std::ptr::from_mut(result)" } else { "std::ptr::from_ref(result).cast_mut()" };
+                format!(r#"let candidate = _NtscProjectionCandidate::<{ty}>({raw});
+                    let Some(ptr) = (&&candidate).checked_pointer() else {{ return unsafe {{ _ntsc_throw_text("nested Rust object must implement Send and Sync") }}; }};"#)
+            } else {
+                let convert = if *writable { "_ntsc_project_mut_ptr" } else { "_ntsc_project_ptr" };
+                format!("let ptr = {convert}::<{ty}>(result);")
+            };
+            let handles = parents.iter().map(|(i, _)| format!("a{i}")).collect::<Vec<_>>().join(", ");
+            let kinds = parents.iter().map(|(_, exclusive)| u8::from(*exclusive).to_string()).collect::<Vec<_>>().join(", ");
+            let transfer = parents.iter().map(|(i, _)| format!("std::mem::forget(_a{i}_borrow);")).collect::<Vec<_>>().join(" ");
+            let count = parents.len();
+            let project = format!(r#"{{ {pointer}
+                let child = unsafe {{ ntsc_shared_object_project_many([{handles}].as_ptr(), [{kinds}].as_ptr(), {count}, ptr, _ntsc_tag("{tag}"), {writable}) }};
+                if child == 0 {{ unsafe {{ _ntsc_throw_text("could not retain the Rust source borrows") }} }}
+                else {{ {transfer} child }} }}"#);
+            let project = if *receiver_identity {
+                format!("if std::ptr::eq(std::ptr::from_ref(&*result), __ntsc_receiver_ptr) {{ unsafe {{ ntsc_shared_object_retain(a0) }} }} else {{ {project} }}")
+            } else {
+                project
+            };
             match container {
                 ProjectionReturn::Direct => project,
                 ProjectionReturn::Option => format!("match result {{ Some(result) => {project}, None => 0 }}"),
@@ -2982,7 +3051,7 @@ fn export_manifest_content(
                     .cloned()
                     .unwrap_or_else(|| format!("arg{}", index + 1)),
                 help: match kind {
-                    ParamKind::FunctionCallback(sig) if sig.persistent => Some(format!("Pass a named Neutron function or a noncapturing lambda matching {}. Rust can keep it after this call.", sig.label())),
+                    ParamKind::FunctionCallback(sig) if sig.persistent => Some(format!("Pass a named function or a lambda matching {}. Rust owns a snapshot of its captured values.", sig.label())),
                     ParamKind::FunctionCallback(sig) => Some(format!("Pass a named Neutron function or an inline lambda matching {}. Lambda captures last for this call.", sig.label())),
                     ParamKind::IntCallback => Some("Pass an inline Neutron lambda, for example fun(int n) -> int { return n + offset }. It may capture local numbers, booleans and read-only text.".into()),
                     ParamKind::Char => Some("Unicode scalar value as an integer.".into()),
@@ -3020,10 +3089,11 @@ fn export_manifest_content(
                     .trim_end()
                     .into(),
                 )
-            } else if let RetKind::Projection { exclusive, writable, .. } = func.ret {
-                let access = if writable { "mutable" } else { "read-only" };
-                let parent = if exclusive { "The source object remains exclusively borrowed until the last child handle is dropped." } else { "The source object stays alive and shared until the last child handle is dropped." };
-                Some(format!("Returns a {access} child handle. {parent}\n\n{}", func.doc).trim_end().into())
+            } else if let RetKind::Projection { parents, receiver_identity, writable, .. } = &func.ret {
+                let access = if *writable { "mutable" } else { "read-only" };
+                let parent = if parents.iter().any(|(_, mutable)| *mutable) { "Each source stays alive and each mutable source stays exclusively borrowed until the last child handle is dropped." } else { "Each source stays alive and shared until the last child handle is dropped." };
+                let identity = if *receiver_identity { "Returning the receiver itself retains its existing handle. " } else { "" };
+                Some(format!("{identity}A {access} child handle keeps its source borrowed. {parent}\n\n{}", func.doc).trim_end().into())
             } else if func.doc.is_empty() {
                 None
             } else {
@@ -7425,12 +7495,15 @@ fn classify_fn(
         clone_types,
         index,
     );
-    let projection = match params.as_slice() {
-        [ParamKind::Object(_)] => {
-            project_return(&fn_item.sig, param_ref[0], None, known_types, index)
-        }
-        _ => None,
-    };
+    let projection = project_return(
+        &fn_item.sig,
+        None,
+        &params,
+        &param_ref,
+        None,
+        known_types,
+        index,
+    );
     let (ret, returns_future) = choose_borrowed_return(normal, projection)
         .or_else(|| display_return(&fn_item.sig.output, module_path, index))?;
 
@@ -7896,9 +7969,31 @@ fn classify_impl(
             clone_types,
             index,
         );
-        let projection = receiver.and_then(|borrow| {
-            project_return(&fn_item.sig, borrow, Some(&type_path), known_types, index)
-        });
+        let mut projection = project_return(
+            &fn_item.sig,
+            receiver,
+            &params,
+            &param_ref,
+            Some(&type_path),
+            known_types,
+            index,
+        );
+        // Retain the original handle when it is the only possible owner and the
+        // addresses match. A distinct child keeps the source borrow instead.
+        let receiver_ret = match (receiver_ret, &mut projection) {
+            (
+                Some(_),
+                Some(RetKind::Projection {
+                    parents,
+                    receiver_identity,
+                    ..
+                }),
+            ) => {
+                *receiver_identity = parents.len() == 1;
+                projection.take().map(|ret| (ret, false))
+            }
+            (ret, _) => ret,
+        };
         let Some((ret, returns_future)) = receiver_ret
             .or_else(|| into_future_ret.map(|ret| (ret, true)))
             .or_else(|| choose_borrowed_return(normal, projection))
@@ -8447,11 +8542,13 @@ fn choose_borrowed_return(
     normal.or_else(|| projection.map(|ret| (ret, false)))
 }
 
-/// The first argument is a live registry borrow. Rust's method elision rule ties
-/// an elided output to self. For a free function we require a sole object input.
+/// Keep every borrowed object that could back the returned reference alive.
+/// Values reconstructed into bridge-local storage cannot supply such a loan.
 fn project_return(
     sig: &syn::Signature,
-    borrow: ParamRef,
+    receiver: Option<ParamRef>,
+    params: &[ParamKind],
+    refs: &[ParamRef],
     receiver_path: Option<&str>,
     known_types: Option<&HashMap<String, String>>,
     index: &CrateIndex,
@@ -8459,11 +8556,6 @@ fn project_return(
     if sig.asyncness.is_some() {
         return None;
     }
-    let exclusive = match borrow {
-        ParamRef::Ref => false,
-        ParamRef::MutRef => true,
-        _ => return None,
-    };
     let syn::ReturnType::Type(_, output) = &sig.output else {
         return None;
     };
@@ -8482,50 +8574,28 @@ fn project_return(
     let syn::Type::Reference(reference) = target else {
         return None;
     };
-    if sig.inputs.len() != 1 {
-        // Even an elided method result can point into another argument if its
-        // lifetime is tied to self (directly or through a where predicate).
-        // Only accept extra arguments that cannot carry a borrowed child.
-        if receiver_path.is_none()
-            || reference.lifetime.is_some()
-            || sig.generics.lifetimes().next().is_some()
-            || !sig.inputs.iter().skip(1).all(|arg| {
-                let syn::FnArg::Typed(arg) = arg else {
-                    return false;
-                };
-                let syn::Type::Path(ty) = arg.ty.as_ref() else {
-                    return false;
-                };
-                let Some(name) = ty.path.get_ident() else {
-                    return false;
-                };
-                let scalar = name.to_string();
-                matches!(
-                    scalar.as_str(),
-                    "bool"
-                        | "char"
-                        | "i8"
-                        | "i16"
-                        | "i32"
-                        | "i64"
-                        | "i128"
-                        | "isize"
-                        | "u8"
-                        | "u16"
-                        | "u32"
-                        | "u64"
-                        | "u128"
-                        | "usize"
-                        | "f32"
-                        | "f64"
-                )
-            })
-        {
-            return None;
+    let mut parents = Vec::new();
+    let mut typed = params.iter().zip(refs);
+    for (i, input) in sig.inputs.iter().enumerate() {
+        let borrow = match input {
+            syn::FnArg::Receiver(_) => receiver?,
+            syn::FnArg::Typed(_) => match typed.next()? {
+                (ParamKind::Object(_), borrow) => *borrow,
+                (
+                    ParamKind::Int(_) | ParamKind::Float(_) | ParamKind::Bool | ParamKind::Char,
+                    ParamRef::Owned,
+                ) => continue,
+                _ => return None,
+            },
+        };
+        match borrow {
+            ParamRef::Owned => return None,
+            ParamRef::Ref => parents.push((i, false)),
+            ParamRef::MutRef => parents.push((i, true)),
         }
     }
     let writable = reference.mutability.is_some();
-    if writable && !exclusive {
+    if parents.is_empty() || (writable && !parents.iter().any(|(_, mutable)| *mutable)) {
         return None;
     }
     let (owner, path) = object_base(&reference.elem, receiver_path, known_types, index)?;
@@ -8536,7 +8606,8 @@ fn project_return(
     };
     Some(RetKind::Projection {
         object,
-        exclusive,
+        parents,
+        receiver_identity: false,
         writable,
         container,
     })
@@ -11318,11 +11389,8 @@ mod tests {
             let f = api.functions.iter().find(|f| f.name == name).unwrap();
             assert_eq!(param_type_name(&f.params[0]), signature);
         }
-        assert!(
-            api.unsupported
-                .iter()
-                .any(|item| item.name == "Parent_other")
-        );
+        assert!(api.functions.iter().any(|f| f.name == "Parent_other"
+            && matches!(&f.ret, RetKind::Projection { parents, .. } if parents.len() == 2)));
         assert!(
             api.unsupported
                 .iter()
@@ -11331,7 +11399,7 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_receiver_returns_retain_only_identity_checked_handles() {
+    fn borrowed_receiver_returns_preserve_identity_and_project_nested_values() {
         let dir = write_boundary_fixture("borrowed_receiver");
         let discovered = discover_public_api(&dir.0);
         for name in ["Builder_update", "Builder_identity"] {
@@ -11340,12 +11408,30 @@ mod tests {
                 .iter()
                 .find(|f| f.name == name)
                 .unwrap();
-            assert_eq!(function.ret, RetKind::SelfRef("Builder".into()));
+            if name == "Builder_identity" {
+                assert!(matches!(
+                    function.ret,
+                    RetKind::Projection {
+                        receiver_identity: true,
+                        ..
+                    }
+                ));
+            } else {
+                assert_eq!(function.ret, RetKind::SelfRef("Builder".into()));
+            }
             assert_eq!(ret_type_name(&function.ret), "object[Builder]");
         }
-        for name in ["Builder_external", "Builder_async_identity"] {
-            assert!(discovered.unsupported.iter().any(|item| item.name == name));
-        }
+        assert!(
+            discovered
+                .unsupported
+                .iter()
+                .any(|item| item.name == "Builder_async_identity")
+        );
+        assert!(
+            discovered.functions.iter().any(
+                |f| f.name == "Builder_external" && matches!(f.ret, RetKind::Projection { .. })
+            )
+        );
         let lib = emit_lib("boundary", &discovered);
         assert!(lib.contains("std::ptr::from_ref(&*a0_obj)"));
         assert!(lib.contains("std::ptr::eq(std::ptr::from_ref(&*result), __ntsc_receiver_ptr)"));
@@ -12366,7 +12452,7 @@ mod tests {
         assert!(export.contains(r#""type": "object[Machine]""#));
         assert!(lib.contains("_ntsc_shared_put(result, \"fake@1.0.0+/Machine\")"));
         assert!(lib.contains("ntsc_adaptor_fake_escape_async"));
-        assert!(lib.contains("ntsc_async_op_new(ntsc_adaptor_fake_escape_async_work"));
+        assert!(lib.contains("ntsc_async_op_new_owned(ntsc_adaptor_fake_escape_async_work"));
         assert!(export.contains(r#""name": "escape_async""#));
         assert!(export.contains(r#""path": "escape_async""#));
     }

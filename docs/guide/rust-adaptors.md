@@ -169,11 +169,24 @@ callbacks use `fun()`. Omit the return annotation for Rust unit. A lambda
 can update enclosing numbers and booleans and read enclosing text during
 the call.
 
-For an async API, an owned boxed callback, or a callback with a `Send`, `Sync`
-or `'static` bound, pass a named function or a lambda without local captures.
-Rust can store it and call it after the registering function returns, including
-on a worker thread. For example, `@api.save(product)` passes the function
-declared by `fun product(int a, int b) -> int { return a * b }`.
+An async API, an owned boxed callback, or a callback with a `Send`, `Sync`
+or `'static` bound can take a named function or an inline lambda. At
+registration, Neutron copies captured integers, floats, booleans and text into
+an environment owned by the Rust closure. The original locals can go out of
+scope. Later changes to them are independent of the callback. For example,
+this callback still adds five when Rust invokes it on a worker thread.
+
+```nt
+fun remember() {
+    var int extra = 5
+    @api.save(fun(int a, int b) -> int { return a + b + extra })
+}
+```
+
+Each invocation sees a snapshot of the callback's current captures. Its changed
+scalar values persist for subsequent calls. When calls overlap, the last
+completion that changed a given scalar supplies its next value. Rust releases
+the environment when it drops the closure.
 
 ### Calling a macro or choosing generic arguments
 
@@ -190,9 +203,14 @@ In another expression, specify the result inline, for example
 `say(@api.label!("size {}", 513) as string)`. Macro calls accept
 parentheses, brackets and braces, including semicolon-separated arguments
 such as `@api.repeat!["xy"; 2]`. Literal arguments stay Rust literals.
-Each other argument is evaluated once and passed into Rust. Use a scoped
-expression for macros with their own token grammar. Cargo compiles the
-selected specializations alongside the adaptor.
+Each other argument is evaluated once and passed into Rust.
+
+For a macro with a custom token grammar, put the exact Rust tokens in a
+`tokens:` string and pass any Neutron inputs after it. For example,
+`var int n = @api.keyed!(tokens: r"[total => arg0], @twice", count())`
+passes the value of one call to `count()`. Rust sees the brackets, identifier,
+arrow and `@twice` literally. Inputs are named `arg0`, `arg1` and so on in
+order. Cargo compiles the selected specializations alongside the adaptor.
 
 ### Rust expressions and borrows
 
@@ -223,7 +241,8 @@ fun main() {
 | `take: object` input | Transfers a uniquely owned plain `T` into Rust and consumes the Neutron slot |
 
 A borrowed child object can also be used directly when its lifetime is tied
-to a receiver or a single borrowed object argument. For example, given
+to borrowed object arguments. When several objects could supply the result,
+the child keeps all their borrows until it is dropped. For example, given
 `Document::edit(&mut self) -> &mut Page`, the `page` handle keeps the
 document alive and its mutable borrow active until the block exits.
 
@@ -321,7 +340,7 @@ representations for option types.
 | A supported owned struct | `object[T]` | Moves into the object registry; borrowed returns and field getters may require `Clone`. |
 | `&T` / `&mut T` | borrowed | A `&mut` parameter is a mutable borrow for the call. |
 | `self`, `&self`, `&mut self` | receiver | `Type_method(handle, …)`, also callable as `handle.method(…)`. |
-| Synchronous `&Self` / `&mut Self` receiver returns | `object[T]` | Retains the receiver handle after a pointer-identity check; no borrowed pointer escapes. |
+| Synchronous `&Self` / `&mut Self` receiver returns | `object[T]` | Returning the receiver retains its handle. A nested object can use a projected handle that keeps its owner alive. |
 | `&mut impl fmt::Write`, `&mut dyn fmt::Write` | `string` | Rust appends to the supplied text. An `io::Write` sink uses raw bytes. Named writer parameters such as `W: fmt::Write` also work with `&mut W`. |
 | `impl fmt::Display` return | `string` | Rust formats the result during the call. A single-lifetime view with a recognized unconditional `Display` implementation in the same module can also return text. |
 | A unit enum variant | a value | `Enum::Variant` is a value, not a call. |

@@ -255,6 +255,7 @@ struct RustInvocation {
     generics: String,
     delimiters: Option<(char, char)>,
     separators: Vec<char>,
+    tokens: Option<String>,
 }
 
 // ── Parser ──────────────────────────────────────────────────────────────
@@ -2785,12 +2786,35 @@ impl<'src> Parser<'src> {
         let mut separators = Vec::new();
         let mut args = Vec::new();
         self.skip_newlines();
+        let tokens =
+            if is_macro && self.check_ident("tokens") && self.peek_at(1) == &TokenKind::Colon {
+                self.advance();
+                self.advance();
+                self.skip_newlines();
+                let token = self.peek().clone();
+                let TokenKind::StringLiteral(source) = token.kind else {
+                    return Err(ParseError {
+                        span: token.span,
+                        message: "expected a Rust token string after `tokens:`".into(),
+                    });
+                };
+                self.advance();
+                self.skip_newlines();
+                if !self.check(&close) {
+                    self.expect(TokenKind::Comma, "expected ',' before macro input values")?;
+                    self.skip_newlines();
+                }
+                Some(source)
+            } else {
+                None
+            };
         while !self.check(&close) {
             args.push(self.parse_expression()?);
             self.skip_newlines();
             if self.consume(&TokenKind::Comma).is_some() {
                 separators.push(',');
-            } else if is_macro && self.consume(&TokenKind::Semicolon).is_some() {
+            } else if is_macro && tokens.is_none() && self.consume(&TokenKind::Semicolon).is_some()
+            {
                 separators.push(';');
             } else {
                 break;
@@ -2804,6 +2828,7 @@ impl<'src> Parser<'src> {
                 generics,
                 delimiters,
                 separators,
+                tokens,
             },
             paren.span,
             args,
@@ -2838,7 +2863,8 @@ impl<'src> Parser<'src> {
         for arg in args {
             // Macros frequently match literal tokens (format strings in particular).
             // Non-literal arguments are evaluated once on the Neutron side.
-            if invocation.delimiters.is_some()
+            if invocation.tokens.is_none()
+                && invocation.delimiters.is_some()
                 && let Expr::Literal { value, .. } = &arg
             {
                 let literal = match value {
@@ -2856,14 +2882,20 @@ impl<'src> Parser<'src> {
             inputs.push(arg);
         }
         let source = if let Some((open, close)) = invocation.delimiters {
-            let mut tokens = String::new();
-            for (i, arg) in rust_args.iter().enumerate() {
-                tokens.push_str(arg);
-                if let Some(separator) = invocation.separators.get(i) {
-                    tokens.push(*separator);
-                    tokens.push(' ');
-                }
-            }
+            let tokens = invocation
+                .tokens
+                .map(|source| format!("{source}\n"))
+                .unwrap_or_else(|| {
+                    let mut tokens = String::new();
+                    for (i, arg) in rust_args.iter().enumerate() {
+                        tokens.push_str(arg);
+                        if let Some(separator) = invocation.separators.get(i) {
+                            tokens.push(*separator);
+                            tokens.push(' ');
+                        }
+                    }
+                    tokens
+                });
             format!("dep::{path}!{open}{tokens}{close}")
         } else {
             format!(
@@ -3422,6 +3454,47 @@ mod tests {
     fn parse_source(source: &str) -> Result<ntsc_ast::stmt::Program, Vec<ParseError>> {
         let tokens = ntsc_lexer::tokenize(source);
         parse(&tokens)
+    }
+
+    #[test]
+    fn macro_token_templates_preserve_delimiters_and_bind_inputs_once() {
+        for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+            let source = format!(
+                r#"var int n = @api.keyed!{open}tokens: r"arg0 => arg0 // keep", value(){close}"#
+            );
+            let program = parse_source(&source).unwrap();
+            let Stmt::Var {
+                initializer: Some(Expr::Call { arguments, .. }),
+                ..
+            } = &program.statements[0]
+            else {
+                panic!("expected a direct Rust call")
+            };
+            assert_eq!(arguments.len(), 2);
+            assert!(
+                matches!(&arguments[0], Expr::Literal { value: LiteralValue::String(value), .. }
+                if *value == format!("dep::keyed!{open}arg0 => arg0 // keep\n{close}"))
+            );
+            assert!(matches!(&arguments[1], Expr::Call { .. }));
+        }
+        assert!(parse_source(r#"var int n = @api.keyed!{tokens: "static_tokens"}"#).is_ok());
+        for (source, message) in [
+            (
+                "var int n = @api.keyed!(tokens: 5)",
+                "expected a Rust token string",
+            ),
+            (
+                r#"var int n = @api.keyed!(tokens: "arg0" value())"#,
+                "expected ','",
+            ),
+        ] {
+            assert!(
+                parse_source(source)
+                    .unwrap_err()
+                    .iter()
+                    .any(|e| e.message.contains(message))
+            );
+        }
     }
 
     #[test]

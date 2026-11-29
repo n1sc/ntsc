@@ -618,6 +618,35 @@ pub unsafe extern "C" fn ntsc_shared_object_project(
     registry::shared_object_project(parent, ptr, tag, exclusive, writable)
 }
 
+/// Transfer object borrows to one projected child handle.
+///
+/// # Safety
+///
+/// Both arrays must have `count` readable entries. Each handle must correspond
+/// to a live borrow of the indicated kind. The tagged pointee must remain valid
+/// while all those borrows are held. Success consumes them all.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ntsc_shared_object_project_many(
+    handles: *const i64,
+    exclusive: *const u8,
+    count: usize,
+    ptr: *mut std::ffi::c_void,
+    tag: u64,
+    writable: bool,
+) -> i64 {
+    if handles.is_null() || exclusive.is_null() || count == 0 {
+        return 0;
+    }
+    let handles = unsafe { std::slice::from_raw_parts(handles, count) };
+    let kinds = unsafe { std::slice::from_raw_parts(exclusive, count) };
+    let parents = handles
+        .iter()
+        .zip(kinds)
+        .map(|(&id, &kind)| (id, kind != 0))
+        .collect();
+    registry::shared_object_project_many(parents, ptr, tag, writable)
+}
+
 /// Borrow the shared value behind `id` after checking `tag`: retains and
 /// returns its pointer (null on mismatch). The caller must call
 /// `ntsc_shared_object_release` after use.
@@ -1071,9 +1100,16 @@ pub extern "C" fn ntsc_callback_i64_register(function: IntCallback) -> i64 {
     callbacks.len() as i64
 }
 
+mod owned_callback;
+
 type ScopedCallback = extern "C" fn(i64, *mut std::ffi::c_void) -> i64;
 thread_local! {
     static SCOPED_CALLBACKS: std::cell::RefCell<std::collections::HashMap<i64, (ScopedCallback, *mut std::ffi::c_void)>> = Default::default();
+}
+
+fn next_callback_key() -> i64 {
+    static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+    NEXT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[unsafe(no_mangle)]
@@ -1081,15 +1117,20 @@ pub extern "C" fn ntsc_callback_i64_scope(
     function: ScopedCallback,
     env: *mut std::ffi::c_void,
 ) -> i64 {
-    static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
-    let key = NEXT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    let key = next_callback_key();
     SCOPED_CALLBACKS.with_borrow_mut(|entries| entries.insert(key, (function, env)));
     key
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ntsc_callback_i64_end(key: i64) {
-    SCOPED_CALLBACKS.with_borrow_mut(|entries| entries.remove(&key));
+    if key < 0
+        && SCOPED_CALLBACKS
+            .with_borrow_mut(|entries| entries.remove(&key))
+            .is_none()
+    {
+        owned_callback::release(key);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1099,7 +1140,10 @@ pub extern "C" fn ntsc_callback_i64_invoke(key: i64, value: i64) -> i64 {
         return match SCOPED_CALLBACKS.with_borrow(|entries| entries.get(&key).copied()) {
             Some((callback, env)) if ntsc_exception_pending() == 0 => callback(value, env),
             Some(_) => 0,
-            None => ntsc_throw(registry::put_string("expired Rust callback".to_owned())),
+            None if ntsc_exception_pending() != 0 => 0,
+            None => owned_callback::invoke(key, value).unwrap_or_else(|| {
+                ntsc_throw(registry::put_string("expired Rust callback".to_owned()))
+            }),
         };
     }
     let callback = usize::try_from(key)
@@ -1125,6 +1169,30 @@ pub extern "C" fn ntsc_callback_i64_invoke(key: i64, value: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn ntsc_async_op_new(work: extern "C" fn(i64) -> i64, arg: i64) -> i64 {
     registry::async_op_new(Box::new(move || work(arg)))
+}
+
+/// Run cleanup exactly once after work or when an unpolled operation is dropped.
+#[unsafe(no_mangle)]
+pub extern "C" fn ntsc_async_op_new_owned(
+    work: extern "C" fn(i64) -> i64,
+    arg: i64,
+    cleanup: extern "C" fn(i64),
+) -> i64 {
+    struct Job {
+        arg: i64,
+        cleanup: extern "C" fn(i64),
+    }
+    impl Drop for Job {
+        fn drop(&mut self) {
+            (self.cleanup)(self.arg);
+        }
+    }
+    let job = Job { arg, cleanup };
+    registry::async_op_new(Box::new(move || {
+        let result = work(job.arg);
+        drop(job);
+        result
+    }))
 }
 
 /// Poll an offloaded-blocking future. The first poll starts the job on the

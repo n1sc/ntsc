@@ -1653,7 +1653,11 @@ pub(crate) fn emit_await_suspend<'ctx>(
         let crate_name = parts.next().unwrap_or_default().replace('-', "_");
         let fn_name = parts.next().unwrap_or_default();
         let bridge = format!("ntsc_adaptor_{crate_name}_{fn_name}");
-        let args = emit_call_arguments(fn_ctx, arguments)?;
+        let saved = std::mem::take(&mut fn_ctx.allowed_callbacks);
+        super::call::allow_rust_callbacks(fn_ctx, &crate_name, fn_name, arguments, 0);
+        let args = emit_call_arguments(fn_ctx, arguments);
+        fn_ctx.allowed_callbacks = saved;
+        let args = args?;
         if let Some((_, path, _)) = super::call::rust_member_call_target(callee_expr) {
             let actual =
                 super::call::select_call_bridge(&crate_name, &path, arguments, &args, false)?;

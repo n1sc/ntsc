@@ -1184,14 +1184,8 @@ pub(super) fn rust_abi_arguments<'ctx>(
             unreachable!()
         };
         let pointer = value.value.into_pointer_value();
-        let environment = fn_ctx.callback_envs.get(&pointer).copied();
+        let environment = fn_ctx.callback_envs.get(&pointer);
         let direct = params.as_slice() == [Ty::Int] && **return_type == Ty::Int;
-        if persistent && environment.is_some() {
-            return Err(crate::CodegenError::LLVMError(format!(
-                "argument {} to `{bridge}` requires a noncapturing lambda because Rust may retain it or invoke it on another thread",
-                position + 1
-            )));
-        }
         let entry = if direct {
             pointer
         } else {
@@ -1207,8 +1201,27 @@ pub(super) fn rust_abi_arguments<'ctx>(
                 .as_global_value()
                 .as_pointer_value()
         };
-        let (symbol, registration_args) = if let Some(env) = environment {
-            ("ntsc_callback_i64_scope", vec![entry.into(), env.into()])
+        let (symbol, registration_args) = if let Some((env, kinds)) = environment {
+            if persistent {
+                let layout = fn_ctx
+                    .builder
+                    .build_global_string_ptr(kinds, "capture_types")?;
+                let count = fn_ctx
+                    .context
+                    .i64_type()
+                    .const_int(kinds.len() as u64, false);
+                (
+                    "ntsc_callback_i64_own",
+                    vec![
+                        entry.into(),
+                        (*env).into(),
+                        layout.as_pointer_value().into(),
+                        count.into(),
+                    ],
+                )
+            } else {
+                ("ntsc_callback_i64_scope", vec![entry.into(), (*env).into()])
+            }
         } else {
             ("ntsc_callback_i64_register", vec![entry.into()])
         };
@@ -1220,7 +1233,7 @@ pub(super) fn rust_abi_arguments<'ctx>(
                 .builder
                 .build_call(register, &registration_args, "registered_callback")?;
         let key = call_result_to_value(fn_ctx, &registered);
-        if symbol == "ntsc_callback_i64_scope" {
+        if environment.is_some() {
             scoped.push(key);
         }
         abi.push(key.into());
@@ -1304,6 +1317,26 @@ fn enum_call_target<'ctx>(
     }
 }
 
+pub(super) fn allow_rust_callbacks(
+    ctx: &mut FunctionContext<'_, '_>,
+    krate: &str,
+    bridge: &str,
+    arguments: &[Expr],
+    offset: usize,
+) {
+    RUST_CALLBACK_ARGS.with_borrow(|table| {
+        if let Some((_, indices)) = table.get(&table_key(krate, bridge)) {
+            for (i, arg) in arguments.iter().enumerate() {
+                if indices.contains_key(&(i + offset))
+                    && let Expr::Lambda { span, .. } = arg
+                {
+                    ctx.allowed_callbacks.push(*span);
+                }
+            }
+        }
+    });
+}
+
 pub(crate) fn emit_call<'ctx>(
     fn_ctx: &mut FunctionContext<'ctx, '_>,
     callee: &Expr,
@@ -1315,19 +1348,11 @@ pub(crate) fn emit_call<'ctx>(
         .any(|arg| matches!(arg, Expr::Lambda { .. }))
         && let Some((krate, bridge)) = rust_call_target(callee)
         && !super::rust_async(&krate, &bridge)
-        && let Some((_, indices)) =
-            RUST_CALLBACK_ARGS.with_borrow(|m| m.get(&table_key(&krate, &bridge)).cloned())
     {
         let offset = usize::from(
             matches!(callee, Expr::Member { object, .. } if matches!(object.as_ref(), Expr::Variable { name } if fn_ctx.lookup_var(name.lexeme()).is_some())),
         );
-        for (i, arg) in arguments.iter().enumerate() {
-            if let Expr::Lambda { span, .. } = arg
-                && indices.contains_key(&(i + offset))
-            {
-                fn_ctx.allowed_callbacks.push(*span);
-            }
-        }
+        allow_rust_callbacks(fn_ctx, &krate, &bridge, arguments, offset);
     }
     let result = emit_call_inner(fn_ctx, callee, arguments);
     fn_ctx.allowed_callbacks = saved;

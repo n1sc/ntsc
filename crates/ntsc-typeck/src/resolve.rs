@@ -3223,9 +3223,11 @@ impl TypeChecker {
                 span,
             });
         }
+        let saved = self.enter_callback_arguments(callee, arguments);
         for argument in arguments {
             self.check_expression(argument);
         }
+        self.inline_lambda_args = saved;
         match callee {
             Expr::Member { object, property }
                 if matches!(object.as_ref(), Expr::Variable { name } if name.lexeme() == "async")
@@ -3902,7 +3904,7 @@ impl TypeChecker {
         Some(return_type)
     }
 
-    fn check_call(&mut self, callee: &Expr, arguments: &[Expr]) -> Option<Ty> {
+    fn enter_callback_arguments(&mut self, callee: &Expr, arguments: &[Expr]) -> Vec<Span> {
         let saved = std::mem::take(&mut self.inline_lambda_args);
         // Rust method signatures are loaded during codegen, which confirms
         // the exact callback position against the generated export manifest.
@@ -3915,6 +3917,11 @@ impl TypeChecker {
                     _ => None,
                 }));
         }
+        saved
+    }
+
+    fn check_call(&mut self, callee: &Expr, arguments: &[Expr]) -> Option<Ty> {
+        let saved = self.enter_callback_arguments(callee, arguments);
         let result = self.check_call_inner(callee, arguments);
         self.inline_lambda_args = saved;
         result
