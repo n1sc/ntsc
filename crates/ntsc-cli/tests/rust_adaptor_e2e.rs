@@ -768,6 +768,7 @@ fn scoped_rust_expressions_and_sessions_run_through_the_cli() {
             .current_dir(&project.0)
             .env("NTSC_CARGO_HOME", project.0.join("cache"))
             .env("CARGO_NET_OFFLINE", "true")
+            .env("NTSC_FIXTURE_TRACE", "1")
             .output()
             .unwrap()
     };
