@@ -13238,7 +13238,7 @@ mod tests {
     /// Signatures the bridge ABI cannot marshal are skipped instead of
     /// emitting Rust that fails to compile: typed receivers of shapes the
     /// registry cannot supply (`self: &Arc<Self>`), explicit `'static`
-    /// borrows, object returns behind borrows, generics whose behavior
+    /// borrows, object borrows without a source handle, generics whose behavior
     /// bound appears in the return type, and parameters shadowed by a
     /// foreign import (`use reqwest::Client`). Each rule must reject only
     /// its own case: every "still bridged" assertion guards a working
@@ -13254,12 +13254,13 @@ mod tests {
             pub struct Ctx;
             pub struct Presence;
 
-            pub struct Session;
+            pub struct Session(Presence);
             impl Session {
                 pub fn valid(self: &Self) -> i32 { 1 }
                 pub fn arc_receiver(self: &std::sync::Arc<Self>) -> i32 { 2 }
                 pub fn static_borrow(tag: &'static str) -> i32 { 3 }
-                pub fn presence(&self) -> &Presence { unreachable!() }
+                pub fn presence(&self) -> &Presence { &self.0 }
+                pub fn presence_from_tag(_tag: &str) -> &Presence { &Presence }
                 pub fn run<H: Handler>(&self, handler: H) -> u64 { handler.done() }
                 pub fn iter_generic<T: std::str::FromStr>(&self) -> Vec<T> { Vec::new() }
             }
@@ -13295,7 +13296,18 @@ mod tests {
         assert!(names.contains(&"Shard_count"));
         assert!(!names.contains(&"Session_arc_receiver"));
         assert!(!names.contains(&"Session_static_borrow"));
-        assert!(!names.contains(&"Session_presence"));
+        let presence = found.iter().find(|f| f.name == "Session_presence").unwrap();
+        assert_eq!(
+            presence.ret,
+            RetKind::Projection {
+                object: "Presence".into(),
+                parents: vec![(0, false)],
+                receiver_identity: false,
+                writable: false,
+                container: ProjectionReturn::Direct,
+            }
+        );
+        assert!(!names.contains(&"Session_presence_from_tag"));
         assert!(!names.contains(&"Session_iter_generic"));
         assert!(!names.contains(&"Shard_with_client"));
     }
