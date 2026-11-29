@@ -100,6 +100,31 @@ root alias. Array declarations, discarded direct/method results, and borrowed
 array temporaries are checked for leaks. This runtime fixture complements, but
 does not replace, the third-party Cargo checks.
 
+## Scalar APIs and generator performance
+
+The generator now bridges both public predicates in `unicode-ident 1.0.24`,
+`is_xid_start` and `is_xid_continue`. In `data-encoding 2.11.1` it adds
+`Encoding::decode_len` and `Encoding::decode_mut`, which return fallible
+byte counts. Each function also has an offloaded alias. On Linux a Neutron
+program called the identifier predicate with U+03BB, obtained a decoded length
+of two for four hex digits, and caught the error for three digits.
+Generated adaptors for both crates, `regex 1.13.1` and `serde_json 1.0.154`
+passed offline Cargo checks.
+
+The table compares the release-mode emitter at `81267c7` with the scalar API
+changes. Each cell shows the median elapsed milliseconds across nine local
+Linux runs, alternating the order of the two versions. Both read the same
+cached upstream sources. The cold case starts with an empty output directory.
+The unchanged case refreshes the registry copy's eviction timestamp as a normal
+fetch does. The edited case appends a public function to the scratch source.
+Timings include process startup, discovery and output as needed. Cargo
+compilation and network access are outside the measurement.
+
+| Crate | Cold, before → after | Unchanged, before → after | Edited, before → after |
+| --- | ---: | ---: | ---: |
+| `regex 1.13.1` | 101.5 → 90.3 | 102.0 → 2.4 | 100.7 → 93.3 |
+| `serde_json 1.0.154` | 151.5 → 125.0 | 147.9 → 2.4 | 140.7 → 123.9 |
+
 ## Remaining blockers
 
 - Generic impl/self types need explicit, validated monomorphization; this audit
@@ -137,6 +162,28 @@ in the repository's usual target directory. It writes sorted JSON to stdout
 with versions, counts, function paths, and rejection reasons. It does not
 resolve inspected crates, create `.ntsc` adapters, or maintain a second
 Cargo target tree. Redirect stdout if a machine-readable snapshot is needed.
+
+## November 28 interop checks
+
+The default-feature source scan for the ten cached versions of base64, bytes,
+chrono, data-encoding, log, rand, regex, serde_json, unicode-ident and url
+produced 1,672 typed exports, 970 unsupported entries and 11 conditional
+entries. At commit `93680a6` the same sources produced 1,660, 976 and 11
+respectively. Each generated adaptor passed an offline Cargo check.
+
+Six newly callable Rust methods account for the difference. Both the text and
+byte regex types gained `replace`, `replace_all` and `replacen`, each with
+an offloaded alias. A Neutron executable replaced digit runs in `a12b34`
+with `X` and letter runs with `_`, producing `aXbX` and `_12_34`
+respectively. The same program ran with nightly compiler discovery enabled.
+The totals above describe the default source scan only.
+
+Separate executable fixtures checked independent generic arguments, typed
+synchronous callbacks, async object cleanup, Cargo build-script regeneration,
+and nightly discovery of a derived method and repeated macro-generated
+functions. Capturing callbacks, arbitrary const-generic instantiations,
+escaping Rust borrows, direct Rust macro invocation and unsafe contracts
+remain outside this coverage.
 
 ## Reproduce generated-adaptor checks
 

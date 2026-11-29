@@ -30,6 +30,8 @@ pub fn emit_module(
 ) -> Result<(), crate::CodegenError> {
     let _guard = crate::context::CodegenLockGuard::acquire();
 
+    take_rust_expressions();
+
     // Release builds wrap on overflow like C and Go; debug builds keep the
     // catchable exception so a mistake surfaces where it happens.
     OVERFLOW_POLICY.with(|policy| {
@@ -766,7 +768,9 @@ pub(crate) fn emit_top_level<'ctx>(
             body,
             ..
         } => {
-            emit_function(context, module, name, params, return_type, body)?;
+            super::with_local_object_types(|| {
+                emit_function(context, module, name, params, return_type, body)
+            })?;
         }
         Stmt::AsyncFunction { .. } => {}
         Stmt::Class {

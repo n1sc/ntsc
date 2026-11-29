@@ -107,11 +107,13 @@ pub fn project_deps_dir(project_dir: &Path) -> PathBuf {
     project_dir.join(".ntsc")
 }
 
-/// Remove cache entries older than the selected age.
+pub(crate) const LAST_USE_MARKER: &str = ".last-use";
+
+/// Refresh the eviction timestamp for a cache entry.
 pub fn touch_last_use(path: &Path) -> CargoResult<()> {
     std::fs::create_dir_all(path)?;
     let now = filetime_now();
-    std::fs::write(path.join(".last-use"), now.to_string())?;
+    std::fs::write(path.join(LAST_USE_MARKER), now.to_string())?;
     Ok(())
 }
 
@@ -147,7 +149,7 @@ pub fn gc(
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let last_use = path.join(".last-use");
+            let last_use = path.join(LAST_USE_MARKER);
             let modified = std::fs::metadata(&last_use)
                 .and_then(|metadata| metadata.modified())
                 .or_else(|_| entry.metadata().and_then(|metadata| metadata.modified()))

@@ -148,6 +148,7 @@ pub(crate) struct AsyncLayout {
     name: String,
     field_tys: Vec<AsyncFieldTy>,
     fields: HashMap<String, u32>,
+    pub(super) object_slots: HashMap<String, u32>,
     result_index: u32,
 
     /// Index of the first sub-future slot (after params, result, and locals).
@@ -196,6 +197,9 @@ pub(crate) fn async_local_ty(
         return type_annotation_to_ty(&Some(annotation.clone()));
     }
     if let Some(init) = initializer {
+        if super::call::fresh_object_call(init).is_some() {
+            return Ty::Int;
+        }
         if let Some(ty) = expr_to_literal_ty(init) {
             return ty;
         }
@@ -395,13 +399,42 @@ struct SuspendAccum<'a> {
     anon_counter: &'a mut usize,
 }
 
+fn await_argument_type(
+    expr: &Expr,
+    fields: &HashMap<String, u32>,
+    types: &[AsyncFieldTy],
+) -> Option<Ty> {
+    match expr {
+        Expr::Variable { name } => match types.get(*fields.get(name.lexeme())? as usize)? {
+            AsyncFieldTy::Native(ty) => Some(ty.clone()),
+            _ => None,
+        },
+        Expr::Grouping { expression, .. } => await_argument_type(expression, fields, types),
+        Expr::Unary { op, right } if op.lexeme() == "-" => {
+            await_argument_type(right, fields, types).filter(|ty| matches!(ty, Ty::Int | Ty::Float))
+        }
+        _ => expr_to_literal_ty(expr),
+    }
+}
+
 fn enumerate_suspends(
     stmt: &Stmt,
     accum: &mut SuspendAccum<'_>,
 ) -> Result<(), crate::CodegenError> {
     if await_stmt_parts(stmt).is_ok() {
         let (child_name, child_ret_ty, anon_body, anon_return_type) =
-            await_callee_info(stmt, accum.program, accum.anon_counter)?;
+            await_callee_info(stmt, accum.program, accum.anon_counter, |expr| {
+                await_argument_type(expr, accum.fields, accum.field_tys)
+            })?;
+        if let Stmt::Var {
+            name,
+            type_annotation: None,
+            ..
+        } = stmt
+            && let Some(&index) = accum.fields.get(name.lexeme())
+        {
+            accum.field_tys[index as usize] = AsyncFieldTy::Native(child_ret_ty.clone());
+        }
         if let Some(body) = anon_body {
             accum
                 .anon_async_blocks
@@ -591,7 +624,24 @@ pub(crate) fn build_async_layout(
         &mut block_span_to_name,
     );
 
+    // An integer local may hold either a number or a Rust registry handle.
+    // Keep its owned handle separately so cancellation never releases a
+    // coincidentally equal integer, including across branches and polls.
+    let mut object_slots = HashMap::new();
+    if super::RUST_RETURN_TYPES.with(|m| {
+        m.borrow()
+            .values()
+            .any(|ty| super::call::rust_object_label_type(ty).is_some())
+    }) {
+        for i in result_index as usize + 1..sub_field_base as usize {
+            if matches!(field_tys[i], AsyncFieldTy::Native(Ty::Int | Ty::Any)) {
+                object_slots.insert(field_names[i].clone(), field_tys.len() as u32);
+                field_tys.push(AsyncFieldTy::Native(Ty::Int));
+            }
+        }
+    }
     let layout = AsyncLayout {
+        object_slots,
         name: name.lexeme().to_string(),
         field_tys,
         fields,
@@ -845,8 +895,9 @@ pub(crate) fn await_callee_info(
     stmt: &Stmt,
     program: &Program,
     anon_counter: &mut usize,
+    argument_type: impl Fn(&Expr) -> Option<Ty>,
 ) -> Result<AwaitCalleeResult, crate::CodegenError> {
-    let (callee_expr, _arguments) = await_stmt_parts(stmt)?;
+    let (callee_expr, arguments) = await_stmt_parts(stmt)?;
     match callee_expr {
         Expr::Variable { name } => {
             let callee_name = name.lexeme();
@@ -915,18 +966,16 @@ pub(crate) fn await_callee_info(
         {
             Ok(("net.recv_line_async".to_string(), Ty::String, None, None))
         }
-        Expr::Member { object, property }
-            if let Expr::Variable { name } = object.as_ref()
-                && let Some(crate_name) = super::RUST_CRATE_NAMESPACES.with(|m| {
-                    m.borrow()
-                        .get(name.lexeme().trim_start_matches('@'))
-                        .cloned()
-                })
-                && super::rust_async(crate_name.as_str(), property.lexeme()) =>
+        callee
+            if let Some((crate_name, path, _)) = super::call::rust_member_call_target(callee)
+                && super::rust_async(&crate_name, &path) =>
         {
-            let ret_ty = match super::rust_return_label(&crate_name, property.lexeme()).as_deref() {
-                Some("bool") => Ty::Bool,
-                Some("float") => Ty::Float,
+            let bridge = super::select_rust_bridge(&crate_name, &path, arguments.len(), |i| {
+                argument_type(&arguments[i])
+            })?;
+            let ret_ty = match super::rust_return_label(&crate_name, &bridge).as_deref() {
+                Some("bool" | "result[bool]") => Ty::Bool,
+                Some("float" | "result[float]") => Ty::Float,
                 Some("void") | Some("result[void]") => Ty::Void,
                 Some("int") | Some("result[int]") => Ty::Int,
                 Some("string") | Some("result[string]") => Ty::String,
@@ -938,12 +987,7 @@ pub(crate) fn await_callee_info(
                 Some(label) => super::rust_array_elem_ty(label).unwrap_or(Ty::Any),
                 None => Ty::Any,
             };
-            Ok((
-                format!("rust.{crate_name}.{}", property.lexeme()),
-                ret_ty,
-                None,
-                None,
-            ))
+            Ok((format!("rust.{crate_name}.{bridge}"), ret_ty, None, None))
         }
         Expr::Member { object, property }
             if matches!(
@@ -1282,7 +1326,9 @@ pub(crate) fn emit_async_function<'ctx>(
     declare_async_future(context, module, &layout)?;
     declare_async_drop(module, context, &struct_name)?;
 
-    emit_async_poll(context, module, &struct_name, &layout, &body)?;
+    super::with_local_object_types(|| {
+        emit_async_poll(context, module, &struct_name, &layout, &body)
+    })?;
     emit_async_drop(context, module, &struct_name, &layout)?;
 
     if fn_name == "main" {
@@ -1469,6 +1515,12 @@ fn emit_async_drop<'ctx>(
     );
     fn_ctx.future_base = Some((future, future_ty));
 
+    let first_owned = layout.field_tys.len() - layout.object_slots.len();
+    for field in (first_owned..layout.field_tys.len()).rev() {
+        let slot = fn_ctx.future_field(field as u32)?;
+        super::drop_frame_object(&mut fn_ctx, slot)?;
+    }
+
     for (index, field) in layout.field_tys.iter().enumerate() {
         let ptr = fn_ctx.future_field(index as u32)?;
         match field {
@@ -1590,7 +1642,7 @@ pub(crate) fn emit_await_suspend<'ctx>(
 ) -> Result<(), crate::CodegenError> {
     let info = &layout.await_infos[await_idx];
     let stmt = &info.stmt;
-    let (_callee_expr, arguments) = await_stmt_parts(stmt)?;
+    let (callee_expr, arguments) = await_stmt_parts(stmt)?;
 
     let child_slot = fn_ctx.future_field(layout.sub_field_base + await_idx as u32)?;
 
@@ -1601,7 +1653,20 @@ pub(crate) fn emit_await_suspend<'ctx>(
         let crate_name = parts.next().unwrap_or_default().replace('-', "_");
         let fn_name = parts.next().unwrap_or_default();
         let bridge = format!("ntsc_adaptor_{crate_name}_{fn_name}");
-        let args = emit_call_arguments(fn_ctx, arguments)?;
+        let saved = std::mem::take(&mut fn_ctx.allowed_callbacks);
+        super::call::allow_rust_callbacks(fn_ctx, &crate_name, fn_name, arguments, 0);
+        let args = emit_call_arguments(fn_ctx, arguments);
+        fn_ctx.allowed_callbacks = saved;
+        let args = args?;
+        if let Some((_, path, _)) = super::call::rust_member_call_target(callee_expr) {
+            let actual =
+                super::call::select_call_bridge(&crate_name, &path, arguments, &args, false)?;
+            if actual != fn_name {
+                return Err(crate::CodegenError::LLVMError(format!(
+                    "awaited Rust call to `{path}` has inconsistent argument types"
+                )));
+            }
+        }
         // Declare the adaptor bridge on first use, as the synchronous
         // call path does: i64 handles in, an async-op handle out.
         let i64_ty = fn_ctx.context.i64_type();
@@ -1613,13 +1678,9 @@ pub(crate) fn emit_await_suspend<'ctx>(
                 .module
                 .add_function(&bridge, fn_ty, Some(inkwell::module::Linkage::External))
         });
-        let values: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> = args
-            .iter()
-            .map(|a| coerce_to_i64(fn_ctx, a.value).map(Into::into))
-            .collect::<Result<_, _>>()?;
-        let call = fn_ctx
-            .builder
-            .build_call(function, &values, "rust_async_new")?;
+        let values =
+            super::call::rust_abi_arguments(fn_ctx, &crate_name, fn_name, arguments, &args, false)?;
+        let call = values.call(fn_ctx, function)?;
         let handle = call_result_to_value(fn_ctx, &call).into_int_value();
         fn_ctx.builder.build_store(child_slot, handle)?;
         let poll = fn_ctx
@@ -1965,26 +2026,36 @@ pub(crate) fn emit_await_resume<'ctx>(
     // bridge's marshaled result, then drop the completed op. The result
     // is a string handle, an int, or an object handle per the bridge's
     // return label.
-    if info.child_name.starts_with("rust.") {
+    if let Some(bridge) = info.child_name.strip_prefix("rust.") {
         let child_slot = fn_ctx.future_field(layout.sub_field_base + await_idx as u32)?;
         let handle = fn_ctx
             .builder
             .build_load(fn_ctx.context.i64_type(), child_slot, "rust_handle")?
             .into_int_value();
+        let label = bridge
+            .split_once('.')
+            .and_then(|(krate, name)| super::rust_return_label(krate, name));
+        let packed = bridge.split_once('.').is_some_and(|(krate, name)| {
+            super::RUST_PACKED_SCALARS.with(|m| m.borrow().contains(&super::table_key(krate, name)))
+        });
+        let reader = if packed
+            || matches!(
+                label.as_deref(),
+                Some("result[int]" | "result[bool]" | "result[float]")
+            ) {
+            "ntsc_async_scalar_result"
+        } else {
+            "ntsc_async_op_result"
+        };
         let result_fn = fn_ctx
             .module
-            .get_function("ntsc_async_op_result")
-            .ok_or_else(|| {
-                crate::CodegenError::LLVMError("ntsc_async_op_result not declared".into())
-            })?;
+            .get_function(reader)
+            .ok_or_else(|| crate::CodegenError::LLVMError(format!("{reader} not declared")))?;
         let result = fn_ctx
             .builder
             .build_call(result_fn, &[handle.into()], "rust_async_result")?;
         let value = call_result_to_value(fn_ctx, &result);
-        // A worker-thread throw arrives re-raised by `ntsc_async_op_result`
-        // on this thread; unwind the goroutine exactly like a synchronous
-        // bridged call would.
-        fn_ctx.emit_pending_exception_check()?;
+        // Release the completed operation before a worker error unwinds the awaiter.
         let drop_fn = fn_ctx
             .module
             .get_function("ntsc_async_op_drop")
@@ -1998,13 +2069,55 @@ pub(crate) fn emit_await_resume<'ctx>(
             .builder
             .build_store(child_slot, fn_ctx.context.i64_type().const_zero())?;
 
+        fn_ctx.emit_pending_exception_check()?;
+        let value = match &info.child_ret_ty {
+            Ty::Bool => fn_ctx
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::NE,
+                    value.into_int_value(),
+                    fn_ctx.context.i64_type().const_zero(),
+                    "rust_async_bool",
+                )?
+                .into(),
+            Ty::Float => fn_ctx.builder.build_bit_cast(
+                value,
+                fn_ctx.context.f64_type(),
+                "rust_async_float",
+            )?,
+            _ => value,
+        };
+
+        let object = bridge.split_once('.').and_then(|(krate, name)| {
+            let ty = super::call::rust_object_label_type(label.as_deref()?)?;
+            let owner = super::rust_return_origin(krate, name).unwrap_or_else(|| krate.to_owned());
+            Some((owner, ty))
+        });
+        let destination = match stmt {
+            Stmt::Var { name, .. }
+            | Stmt::Expression {
+                expression: Expr::Assign { name, .. },
+            } => Some(name.lexeme()),
+            _ => None,
+        };
+        if let Some(name) = destination {
+            if let Some(slot) = super::frame_object_slot(fn_ctx, name)? {
+                super::drop_frame_object(fn_ctx, slot)?;
+                if object.is_some() {
+                    fn_ctx.builder.build_store(slot, value)?;
+                }
+            }
+            super::set_rust_object_var(name, object.clone());
+        }
         match stmt {
             Stmt::Expression {
                 expression: Expr::Assign { name, .. },
             } => emit_await_assignment(fn_ctx, name, value, &info.child_ret_ty)?,
             Stmt::Expression { .. } => {
-                if matches!(info.child_ret_ty, Ty::String) {
-                    emit_drop_value(fn_ctx, &TypedValue::new(value, Ty::String))?;
+                if let Some((owner, _)) = object {
+                    super::emit_object_release(fn_ctx, &owner, value.into_int_value())?;
+                } else if ty_is_owned_handle(&info.child_ret_ty) {
+                    emit_drop_value(fn_ctx, &TypedValue::new(value, info.child_ret_ty.clone()))?;
                 }
             }
             Stmt::Var {
@@ -2490,6 +2603,11 @@ pub(crate) fn emit_async_return_statement<'ctx>(
                 .build_store(*slot, default_llvm_value(&value.ntsc_type, fn_ctx.context))?;
         }
         if let Expr::Variable { name } = expr {
+            if let Some(slot) = super::frame_object_slot(fn_ctx, name.lexeme())? {
+                fn_ctx
+                    .builder
+                    .build_store(slot, fn_ctx.context.i64_type().const_zero())?;
+            }
             super::set_rust_object_var(name.lexeme(), None);
         }
         Some(value.value)

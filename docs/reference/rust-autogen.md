@@ -51,7 +51,21 @@ predicates. It preserves macro scope and host/default or requested feature
 gates; unknown custom build-script flags are disabled, not assumed enabled.
 Available path or exactly pinned cached dependency re-exports are scanned
 with their forwarded Cargo features. This is not general macro expansion or
-a compiler-derived API inventory.
+a compiler-derived API inventory in the default source scan. Generated
+`OUT_DIR` includes can supply Cargo build-script cfgs. With
+`experimental.rust_compiler_discovery = true`, a nightly Rust compiler
+expands the selected dependency before classification, including procedural
+macro outputs. The adaptor still checks which expanded signatures fit its ABI.
+
+### Call-site specialization
+
+An explicit result type on a Rust call or macro invocation requests an
+on-demand bridge. Scoped Rust expressions and sessions use the same Cargo
+graph. The program sources and generated ABI wrappers live in separate Rust
+modules under `.ntsc/.bundle-<digest>/src/`. The digest identifies the
+specialized archive. Cargo reuses dependency builds across specializations.
+Manifest coverage counts the pregenerated API. See the
+[call syntax and ownership rules](../guide/rust-adaptors.md#rust-expressions-and-borrows).
 
 ## Performance goals
 
@@ -99,6 +113,7 @@ nullable handles for values that already have a runtime handle:
 | `Option<int>`, `Option<bool>`, `Option<float>` | an option cell handle, `0` for `None` | option operations / nullness checks |
 | `Option<String>` / `Option<Vec<T>>` | a nullable string or array handle | test for `0` before using the handle |
 | `Option<Struct>` | a nullable object handle | test for `0`, then use object accessors or methods |
+| `Result<usize, E>`, `Result<bool, E>`, `Result<f32, E>` and other integer or float widths | an integer, boolean, or float | direct calls and `await` return the success value. Integer overflow raises an exception. |
 | `Result<T, E>` | the `Ok` payload representation | `Err` becomes a catchable Neutron exception |
 
 The generated manifest is authoritative for nested and foreign types. Do not
@@ -118,12 +133,19 @@ Method returns of byte arrays retain their existing `array[int]` labels;
 fixed-byte public field getters use the existing `bytes` label.
 
 A synchronous method with a borrowed receiver and a direct `&Self` or
-`&mut Self` return uses the existing `object[T]` label. The emitter records
-the receiver pointer before the call and checks the returned pointer against
-it. A match retains the receiver's existing handle; a mismatch raises an
-exception. The borrow guard is released on success and unwinding, and no
-borrowed pointer is registered as an owned allocation. Associated functions,
-owned receivers, and native async borrowed returns are excluded.
+`&mut Self` return uses the existing `object[T]` label. When the receiver
+is the sole possible source, returning the receiver itself retains its existing handle. Returning a different object of the same
+type creates a projection when the object implements `Send + Sync + 'static`.
+Signatures with temporary inputs that might back the result can return the
+receiver by identity. A different address raises an exception in that case.
+
+A method returning a reference to a different concrete object can produce a
+projected handle. Free functions can also project from borrowed object
+arguments. The projected handle holds all possible source borrows, including through
+`Option` and `Result` returns. A read-only projection permits shared access.
+A mutable projection holds the source exclusively until its last release.
+Moving a projected value out of the registry fails. The registry releases
+nested projections iteratively when their handles go out of scope.
 
 The returned share is owned by the destination slot or expression temporary.
 Replacing a slot releases its prior share even if that slot was an argument;
@@ -179,6 +201,7 @@ Scalar option cells are libc-allocated (`_ntsc_option_cell` /
 ## Manifest
 
 Top level: `schema_version` (currently 3), `module` (the crate name),
+optional `description` from the Cargo package,
 `functions` (bridges, async aliases, and poll entries, then
 unsupported items), `callbacks` (trait, generated type, methods with
 queued argument labels in order). `types`/`enums` are reserved and
@@ -187,6 +210,8 @@ empty in v3.
 A typed entry carries `name`, `path` (crate-rooted call path),
 `status` (`"typed"`), `params` (`[{name, tier, type}]`),
 `return` (`{tier, type}`), `symbol`, `async`, and optional `doc`.
+Parameter names follow the Rust declaration where available. An optional
+`help` string explains argument units or required lengths in Neutron.
 An untyped entry carries `name`, `path`, `status` (one of
 `"opaque"`, `"conditional"`, `"unsupported"`, `"probe_failed"`),
 `reason`, and optional `signature`. Only tier-1 labels appear
