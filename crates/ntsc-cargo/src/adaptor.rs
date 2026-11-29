@@ -8482,8 +8482,47 @@ fn project_return(
     let syn::Type::Reference(reference) = target else {
         return None;
     };
-    if sig.inputs.len() != 1 && (receiver_path.is_none() || reference.lifetime.is_some()) {
-        return None;
+    if sig.inputs.len() != 1 {
+        // Even an elided method result can point into another argument if its
+        // lifetime is tied to self (directly or through a where predicate).
+        // Only accept extra arguments that cannot carry a borrowed child.
+        if receiver_path.is_none()
+            || reference.lifetime.is_some()
+            || sig.generics.lifetimes().next().is_some()
+            || !sig.inputs.iter().skip(1).all(|arg| {
+                let syn::FnArg::Typed(arg) = arg else {
+                    return false;
+                };
+                let syn::Type::Path(ty) = arg.ty.as_ref() else {
+                    return false;
+                };
+                let Some(name) = ty.path.get_ident() else {
+                    return false;
+                };
+                let scalar = name.to_string();
+                matches!(
+                    scalar.as_str(),
+                    "bool"
+                        | "char"
+                        | "i8"
+                        | "i16"
+                        | "i32"
+                        | "i64"
+                        | "i128"
+                        | "isize"
+                        | "u8"
+                        | "u16"
+                        | "u32"
+                        | "u64"
+                        | "u128"
+                        | "usize"
+                        | "f32"
+                        | "f64"
+                )
+            })
+        {
+            return None;
+        }
     }
     let writable = reference.mutability.is_some();
     if writable && !exclusive {
@@ -11261,6 +11300,11 @@ mod tests {
             pub fn immediate(f: &mut dyn FnMut(f32, bool) -> String) -> String { f(0.5, true) }
             pub async fn deferred(f: impl FnOnce(i64) -> i64) -> i64 { f(42) }
             pub fn stored<F: Fn() + 'static>(_: F) {}
+            pub struct Child;
+            pub struct Parent(Child);
+            impl Parent {
+                pub fn other<'a>(&'a self, other: &'a Child) -> &Child { other }
+            }
             pub fn unsupported(f: &dyn Fn(&std::path::Path)) { f(std::path::Path::new(".")) }
         "#,
         )
@@ -11274,6 +11318,11 @@ mod tests {
             let f = api.functions.iter().find(|f| f.name == name).unwrap();
             assert_eq!(param_type_name(&f.params[0]), signature);
         }
+        assert!(
+            api.unsupported
+                .iter()
+                .any(|item| item.name == "Parent_other")
+        );
         assert!(
             api.unsupported
                 .iter()
