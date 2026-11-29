@@ -127,10 +127,12 @@ mismatch is an error, not a lookup miss.
 
 Use the Rust function name when its type parameters come directly from scalar
 arguments. For a Rust function `second<T>(a: T, b: T) -> T`, the Neutron call
-`@api.second(4, 9)` returns the integer `9`. Calls can infer up to two
-independent unconstrained parameters from integers, floats, booleans and
-strings. Repeated uses of a parameter must agree. The generated crate
-reference also lists the explicit specializations.
+`@api.second(4, 9)` returns the integer `9`. The generator specializes integers, floats, booleans and strings. It also
+filters candidates by standard bounds in the signature or a `where` clause.
+For example, `T: Copy + Ord` accepts Neutron integers and booleans. Repeated
+uses of a parameter must agree. The generator emits up to 24 combinations per
+family. For larger families, choose the Rust arguments at the call site.
+The generated crate reference lists the explicit specializations.
 
 Regex replacement accepts text and raw bytes through their respective methods.
 
@@ -142,32 +144,55 @@ fun main() {
 }
 ```
 
-This prints `aXbX`. A synchronous Rust API accepting `&dyn Fn(i64) -> i64`
-or `&mut dyn FnMut(i64) -> i64` can call an inline Neutron lambda. The
-lambda can update an enclosing integer, float or boolean and read an enclosing
-string. Each call sees the current values. For example, if `apply` calls its
-callback twice, the following increments `visits` twice.
+This prints `aXbX`. A synchronous Rust function can also invoke a Neutron
+lambda. For example, these two Rust functions take different callbacks.
+
+```rust
+pub fn apply(n: i64, f: &mut dyn FnMut(i64) -> i64) -> i64 { f(f(n)) }
+pub fn label(f: impl FnOnce(&str, bool) -> String) -> String { f("count", true) }
+```
 
 ```nt
 var int visits = 0
 @api.apply(5, fun(int n) -> int { visits = visits + 1; return n + visits })
+say(@api.label(fun(string name, bool enabled) -> string {
+    if (enabled) { return name + " enabled" }
+    return name
+}))
 ```
+
+Match the argument order and return type shown in the generated reference.
+Integer arguments use Neutron `int`, with range checks in both directions.
+Rust `f32` and `f64` use `float`. Rust `String` and `&str` inputs use
+`string`, and text results return an owned Rust `String`. Zero-argument
+callbacks use `fun()`. Omit the return annotation for Rust unit. A lambda
+can update enclosing numbers and booleans and read enclosing text during
+the call.
+
+For an async API, an owned boxed callback, or a callback with a `Send`, `Sync`
+or `'static` bound, pass a named function or a lambda without local captures.
+Rust can store it and call it after the registering function returns, including
+on a worker thread. For example, `@api.save(product)` passes the function
+declared by `fun product(int a, int b) -> int { return a * b }`.
 
 ### Calling a macro or choosing generic arguments
 
-Use `as` to choose the Neutron result type for a call that Rust compiles on
-demand. For example, given a crate exporting a `label!` macro and a
-`size<const N: usize>()` function, both calls work from a Neutron function.
+A typed binding or a function's return annotation supplies the Neutron
+result type for a direct Rust macro or generic call. A standalone call
+discards its result in Rust.
 
 ```nt
-var string title = @api.label!("size {}", 513) as string
-var int width = @api.size::<{ 1 << 9 }>() as int
+var string title = @api.label!("size {}", 513)
+fun width() -> int { return @api.size::<{ 1 << 9 }>() }
 ```
 
-A direct macro call preserves literal arguments and evaluates each Neutron
-expression argument once. For macros that match custom punctuation, use the
-scoped form below. Cargo builds the selected specializations alongside the
-ordinary adaptor. Changing a specialization reuses the compiled dependencies.
+In another expression, specify the result inline, for example
+`say(@api.label!("size {}", 513) as string)`. Macro calls accept
+parentheses, brackets and braces, including semicolon-separated arguments
+such as `@api.repeat!["xy"; 2]`. Literal arguments stay Rust literals.
+Each other argument is evaluated once and passed into Rust. Use a scoped
+expression for macros with their own token grammar. Cargo compiles the
+selected specializations alongside the adaptor.
 
 ### Rust expressions and borrows
 
@@ -196,6 +221,24 @@ fun main() {
 | `void` | `()` |
 | Tracked Rust object input | `&T` for the duration of the expression |
 | `take: object` input | Transfers a uniquely owned plain `T` into Rust and consumes the Neutron slot |
+
+A borrowed child object can also be used directly when its lifetime is tied
+to a receiver or a single borrowed object argument. For example, given
+`Document::edit(&mut self) -> &mut Page`, the `page` handle keeps the
+document alive and its mutable borrow active until the block exits.
+
+```nt
+var doc = @api.Document_new()
+{
+    var page = doc.edit()
+    page.set(9)
+}
+say(doc.page().number())
+```
+
+An immutable child handle permits shared reads. Moving the value out of a
+child handle fails. These bridges also handle `Option` and `Result` around
+the child reference. Projected child types must be `Send + Sync + 'static`.
 
 A `session` keeps Rust locals and their borrows alive between Neutron
 calls. The body starts on the first `resume(int)`. A yield returns a value to

@@ -95,6 +95,7 @@ pub(crate) fn render(
                 RustType::Float => format!("f64::from({body})"),
                 RustType::String => format!("String::from({body})"),
                 RustType::Bytes => format!("Vec::<u8>::from({body})"),
+                RustType::Void => format!("{{ let _ = {body}; }}"),
                 _ => body,
             };
         }

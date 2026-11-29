@@ -950,7 +950,7 @@ fn emit_lambda<'ctx>(
         "__lambda_{}",
         fn_ctx.function.get_name().to_str().unwrap_or("anon")
     );
-    let (normal_ty, _) = fn_type_from_params(fn_ctx.context, params, return_type);
+    let (normal_ty, param_types) = fn_type_from_params(fn_ctx.context, params, return_type);
     let ptr_ty = fn_ctx.context.ptr_type(AddressSpace::default());
     let env_ty = fn_ctx
         .context
@@ -960,11 +960,7 @@ fn emit_lambda<'ctx>(
     let fn_ty = if captures.is_empty() {
         normal_ty
     } else {
-        if !fn_ctx.allowed_callbacks.contains(&span)
-            || params.len() != 1
-            || type_annotation_to_ty(&params[0].type_annotation) != Ty::Int
-            || function_return_ty(return_type) != Ty::Int
-        {
+        if !fn_ctx.allowed_callbacks.contains(&span) {
             return Err(crate::CodegenError::LLVMError(
                 "capturing lambda requires a synchronous Rust callback parameter".into(),
             ));
@@ -988,110 +984,104 @@ fn emit_lambda<'ctx>(
             fn_ctx.builder.build_store(field, slot)?;
         }
         environment = Some(env);
-        fn_ctx
-            .context
-            .i64_type()
-            .fn_type(&[fn_ctx.context.i64_type().into(), ptr_ty.into()], false)
+        let mut inputs = normal_ty.get_param_types();
+        inputs.push(ptr_ty.into());
+        match normal_ty.get_return_type() {
+            Some(output) => output.fn_type(&inputs, false),
+            None => fn_ctx.context.void_type().fn_type(&inputs, false),
+        }
     };
     let function =
         fn_ctx
             .module
             .add_function(&name, fn_ty, Some(inkwell::module::Linkage::Internal));
 
-    if !body.is_empty() {
-        with_local_object_types(|| -> Result<(), crate::CodegenError> {
-            let entry = fn_ctx.context.append_basic_block(function, "entry");
-            let builder = fn_ctx.context.create_builder();
-            builder.position_at_end(entry);
-            let entry_builder = fn_ctx.context.create_builder();
-            entry_builder.position_at_end(entry);
+    with_local_object_types(|| -> Result<(), crate::CodegenError> {
+        let entry = fn_ctx.context.append_basic_block(function, "entry");
+        let builder = fn_ctx.context.create_builder();
+        builder.position_at_end(entry);
+        let entry_builder = fn_ctx.context.create_builder();
+        entry_builder.position_at_end(entry);
 
-            let ret_ty = function_return_ty(return_type);
-            let mut lambda_ctx = FunctionContext::new(
-                function,
-                &builder,
-                &entry_builder,
-                entry,
-                fn_ctx.module,
-                ret_ty.clone(),
-                fn_ctx.context,
-            );
+        let ret_ty = function_return_ty(return_type);
+        let mut lambda_ctx = FunctionContext::new(
+            function,
+            &builder,
+            &entry_builder,
+            entry,
+            fn_ctx.module,
+            ret_ty.clone(),
+            fn_ctx.context,
+        );
 
-            if environment.is_some() {
-                let env = function.get_nth_param(1).unwrap().into_pointer_value();
-                for (i, (name, ty)) in captured_slots.into_iter().enumerate() {
-                    let field = builder.build_struct_gep(env_ty, env, i as u32, "capture_field")?;
-                    let ptr = builder
-                        .build_load(ptr_ty, field, "capture_slot")?
-                        .into_pointer_value();
-                    if ty == Ty::String {
-                        let value = builder.build_load(
-                            ty_to_llvm(&ty, fn_ctx.context),
-                            ptr,
-                            "capture_text",
-                        )?;
-                        let owned = clone_string_value(
-                            &mut lambda_ctx,
-                            &TypedValue::new(value, ty.clone()),
-                        )?;
-                        let local = lambda_ctx.alloca(name, &ty)?;
-                        builder.build_store(local, owned)?;
-                        lambda_ctx.define_var(name, local, ty.clone());
-                        lambda_ctx.mark_owned_if_heap(name, &ty);
-                    } else {
-                        lambda_ctx.define_var(name, ptr, ty);
-                    }
-                }
-            }
-
-            // Owned lambda params (arrays/strings, not `view`) own the
-            // value passed by the caller and must drop it at exit.
-            for (i, param) in params.iter().enumerate() {
-                let pty = type_annotation_to_ty(&param.type_annotation);
-                let ptr = lambda_ctx.alloca(param.name.lexeme(), &pty)?;
-                let arg_value = function.get_nth_param(i as u32).ok_or_else(|| {
-                    crate::CodegenError::LLVMError(format!(
-                        "missing lambda param {}",
-                        param.name.lexeme()
-                    ))
-                })?;
-                lambda_ctx.builder.build_store(ptr, arg_value)?;
-                lambda_ctx.define_var(param.name.lexeme(), ptr, pty.clone());
-
-                lambda_ctx.mark_owned_if_heap(param.name.lexeme(), &pty);
-            }
-
-            for stmt in body {
-                emit_statement_in_function(&mut lambda_ctx, stmt)?;
-            }
-
-            emit_exception_return(&mut lambda_ctx, &ret_ty, fn_ctx.context)?;
-            let current_block = lambda_ctx.builder.get_insert_block().unwrap();
-            if current_block.get_terminator().is_none() {
-                emit_drop_all_owned(&mut lambda_ctx)?;
-                if ret_ty == Ty::Void {
-                    lambda_ctx.builder.build_return(None)?;
+        if environment.is_some() {
+            let env = function
+                .get_nth_param(params.len() as u32)
+                .unwrap()
+                .into_pointer_value();
+            for (i, (name, ty)) in captured_slots.into_iter().enumerate() {
+                let field = builder.build_struct_gep(env_ty, env, i as u32, "capture_field")?;
+                let ptr = builder
+                    .build_load(ptr_ty, field, "capture_slot")?
+                    .into_pointer_value();
+                if ty == Ty::String {
+                    let value =
+                        builder.build_load(ty_to_llvm(&ty, fn_ctx.context), ptr, "capture_text")?;
+                    let owned =
+                        clone_string_value(&mut lambda_ctx, &TypedValue::new(value, ty.clone()))?;
+                    let local = lambda_ctx.alloca(name, &ty)?;
+                    builder.build_store(local, owned)?;
+                    lambda_ctx.define_var(name, local, ty.clone());
+                    lambda_ctx.mark_owned_if_heap(name, &ty);
                 } else {
-                    let default = default_llvm_value(&ret_ty, fn_ctx.context);
-                    lambda_ctx.builder.build_return(Some(&default))?;
+                    lambda_ctx.define_var(name, ptr, ty);
                 }
             }
-            Ok(())
-        })?;
-    }
+        }
+
+        // Owned lambda params (arrays/strings, not `view`) own the
+        // value passed by the caller and must drop it at exit.
+        for (i, param) in params.iter().enumerate() {
+            let pty = type_annotation_to_ty(&param.type_annotation);
+            let ptr = lambda_ctx.alloca(param.name.lexeme(), &pty)?;
+            let arg_value = function.get_nth_param(i as u32).ok_or_else(|| {
+                crate::CodegenError::LLVMError(format!(
+                    "missing lambda param {}",
+                    param.name.lexeme()
+                ))
+            })?;
+            lambda_ctx.builder.build_store(ptr, arg_value)?;
+            lambda_ctx.define_var(param.name.lexeme(), ptr, pty.clone());
+
+            lambda_ctx.mark_owned_if_heap(param.name.lexeme(), &pty);
+        }
+
+        for stmt in body {
+            emit_statement_in_function(&mut lambda_ctx, stmt)?;
+        }
+
+        emit_exception_return(&mut lambda_ctx, &ret_ty, fn_ctx.context)?;
+        let current_block = lambda_ctx.builder.get_insert_block().unwrap();
+        if current_block.get_terminator().is_none() {
+            emit_drop_all_owned(&mut lambda_ctx)?;
+            if ret_ty == Ty::Void {
+                lambda_ctx.builder.build_return(None)?;
+            } else {
+                let default = default_llvm_value(&ret_ty, fn_ctx.context);
+                lambda_ctx.builder.build_return(Some(&default))?;
+            }
+        }
+        Ok(())
+    })?;
 
     let ptr = function.as_global_value().as_pointer_value();
     if let Some(env) = environment {
         fn_ctx.callback_envs.insert(ptr, env);
     }
-    let param_tys: Vec<Ty> = params
-        .iter()
-        .map(|p| type_annotation_to_ty(&p.type_annotation))
-        .collect();
     Ok(TypedValue::new(
         ptr.into(),
         Ty::Function {
-            params: param_tys,
+            params: param_types,
             return_type: Box::new(function_return_ty(return_type)),
         },
     ))

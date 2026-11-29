@@ -140,6 +140,14 @@ exception. The borrow guard is released on success and unwinding, and no
 borrowed pointer is registered as an owned allocation. Associated functions,
 owned receivers, and native async borrowed returns are excluded.
 
+A method returning a reference to a different concrete object can produce a
+projected handle. A free function with one borrowed object argument can do the
+same. A projected handle keeps its source borrow alive, including through
+`Option` and `Result` returns. A read-only projection permits shared access.
+A mutable projection holds the source exclusively until its last release.
+Moving a projected value out of the registry fails. The registry releases
+nested projections iteratively when their handles go out of scope.
+
 The returned share is owned by the destination slot or expression temporary.
 Replacing a slot releases its prior share even if that slot was an argument;
 a previously consumed handle releases as a no-op. Keeping an extra share

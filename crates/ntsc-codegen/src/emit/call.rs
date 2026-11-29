@@ -1032,13 +1032,13 @@ pub(crate) fn flatten_array_elements(elements: &[Expr]) -> Result<Vec<&Expr>, cr
     Ok(flat)
 }
 
-struct RustArguments<'ctx> {
+pub(super) struct RustArguments<'ctx> {
     abi: Vec<BasicMetadataValueEnum<'ctx>>,
     scoped: Vec<BasicValueEnum<'ctx>>,
 }
 
 impl<'ctx> RustArguments<'ctx> {
-    fn call(
+    pub(super) fn call(
         self,
         ctx: &FunctionContext<'ctx, '_>,
         target: FunctionValue<'ctx>,
@@ -1055,7 +1055,84 @@ impl<'ctx> RustArguments<'ctx> {
     }
 }
 
-fn rust_abi_arguments<'ctx>(
+/// Adapt the runtime's two-word scoped entry point to a statically typed lambda.
+fn packed_callback<'ctx>(
+    ctx: &FunctionContext<'ctx, '_>,
+    target: FunctionValue<'ctx>,
+    params: &[Ty],
+    result: &Ty,
+    captured: bool,
+) -> Result<FunctionValue<'ctx>, crate::CodegenError> {
+    let word = ctx.context.i64_type();
+    let ptr = ctx.context.ptr_type(AddressSpace::default());
+    let abi = if captured {
+        word.fn_type(&[word.into(), ptr.into()], false)
+    } else {
+        word.fn_type(&[word.into()], false)
+    };
+    let thunk = ctx.module.add_function(
+        "__ntsc_rust_callback",
+        abi,
+        Some(inkwell::module::Linkage::Internal),
+    );
+    let builder = ctx.context.create_builder();
+    builder.position_at_end(ctx.context.append_basic_block(thunk, "entry"));
+    let frame = thunk.get_nth_param(0).unwrap();
+    let mut args = Vec::new();
+    let get = ctx.module.get_function("ntsc_array_get").unwrap();
+    for (i, ty) in params.iter().enumerate() {
+        let raw = builder
+            .build_call(
+                get,
+                &[frame.into(), word.const_int(i as u64, false).into()],
+                "slot",
+            )?
+            .try_as_basic_value()
+            .basic()
+            .unwrap()
+            .into_int_value();
+        let arg: BasicValueEnum<'ctx> = match ty {
+            Ty::Bool => builder
+                .build_int_compare(IntPredicate::NE, raw, word.const_zero(), "boolean")?
+                .into(),
+            Ty::Float => builder.build_bit_cast(raw, ctx.context.f64_type(), "number")?,
+            // The Rust caller drops its temporary text after invoke. Lambda
+            // parameters own their strings and release them on every exit.
+            Ty::String => builder
+                .build_call(
+                    ctx.module.get_function("ntsc_string_clone").unwrap(),
+                    &[raw.into()],
+                    "text",
+                )?
+                .try_as_basic_value()
+                .basic()
+                .unwrap(),
+            Ty::Int => raw.into(),
+            _ => unreachable!("validated callback input"),
+        };
+        args.push(arg.into());
+    }
+    if captured {
+        args.push(thunk.get_nth_param(1).unwrap().into());
+    }
+    let call = builder
+        .build_call(target, &args, "callback")?
+        .try_as_basic_value()
+        .basic();
+    let output = match result {
+        Ty::Void => word.const_zero(),
+        Ty::Bool => builder.build_int_z_extend(call.unwrap().into_int_value(), word, "boolean")?,
+        Ty::Float => builder
+            .build_bit_cast(call.unwrap().into_float_value(), word, "bits")?
+            .into_int_value(),
+        Ty::String | Ty::Int => call.unwrap().into_int_value(),
+        _ => unreachable!("validated callback output"),
+    };
+    builder.build_return(Some(&output))?;
+    Ok(thunk)
+}
+
+pub(super) fn rust_abi_arguments<'ctx>(
     fn_ctx: &mut FunctionContext<'ctx, '_>,
     krate: &str,
     bridge: &str,
@@ -1078,30 +1155,62 @@ fn rust_abi_arguments<'ctx>(
     let mut abi = Vec::with_capacity(values.len());
     for (i, value) in values.iter().enumerate() {
         let position = i + offset;
-        let is_callback = callbacks
+        let Some(required) = callbacks
             .as_ref()
-            .is_some_and(|(_, indices)| indices.contains(&position));
-        if !is_callback {
+            .and_then(|(_, positions)| positions.get(&position))
+        else {
             abi.push(coerce_to_i64(fn_ctx, value.value)?.into());
             continue;
-        }
-        let inline =
-            matches!(expressions.get(i), Some(Expr::Lambda { body, .. }) if !body.is_empty());
-        let signature_matches = matches!(&value.ntsc_type, Ty::Function { params, return_type }
-            if params.as_slice() == [Ty::Int] && return_type.as_ref() == &Ty::Int);
-        if !inline || !signature_matches {
+        };
+        let callable = match expressions.get(i) {
+            Some(Expr::Lambda { .. }) => true,
+            Some(Expr::Variable { name }) => function_reference(fn_ctx, name.lexeme())
+                .is_some_and(|declared| declared.value == value.value),
+            _ => false,
+        };
+        let persistent = required.persistent;
+        let required = &required.signature;
+        if !callable || &value.ntsc_type != required {
             return Err(crate::CodegenError::LLVMError(format!(
-                "argument {} to `{bridge}` requires a Neutron lambda of type fun(int) -> int",
+                "argument {} to `{bridge}` requires a Neutron lambda or named function of type {required}",
                 position + 1
             )));
         }
-        let mut registration_args = vec![value.value.into()];
-        let environment = fn_ctx.callback_envs.get(&value.value.into_pointer_value());
-        let symbol = if let Some(env) = environment {
-            registration_args.push((*env).into());
-            "ntsc_callback_i64_scope"
+        let Ty::Function {
+            params,
+            return_type,
+        } = required
+        else {
+            unreachable!()
+        };
+        let pointer = value.value.into_pointer_value();
+        let environment = fn_ctx.callback_envs.get(&pointer).copied();
+        let direct = params.as_slice() == [Ty::Int] && **return_type == Ty::Int;
+        if persistent && environment.is_some() {
+            return Err(crate::CodegenError::LLVMError(format!(
+                "argument {} to `{bridge}` requires a noncapturing lambda because Rust may retain it or invoke it on another thread",
+                position + 1
+            )));
+        }
+        let entry = if direct {
+            pointer
         } else {
-            "ntsc_callback_i64_register"
+            let target = pointer
+                .get_name()
+                .to_str()
+                .ok()
+                .and_then(|name| fn_ctx.module.get_function(name))
+                .ok_or_else(|| {
+                    crate::CodegenError::LLVMError("missing Rust callback lambda".into())
+                })?;
+            packed_callback(fn_ctx, target, params, return_type, environment.is_some())?
+                .as_global_value()
+                .as_pointer_value()
+        };
+        let (symbol, registration_args) = if let Some(env) = environment {
+            ("ntsc_callback_i64_scope", vec![entry.into(), env.into()])
+        } else {
+            ("ntsc_callback_i64_register", vec![entry.into()])
         };
         let register = fn_ctx.module.get_function(symbol).ok_or_else(|| {
             crate::CodegenError::LLVMError(format!("missing runtime function `{symbol}`"))
@@ -1111,7 +1220,7 @@ fn rust_abi_arguments<'ctx>(
                 .builder
                 .build_call(register, &registration_args, "registered_callback")?;
         let key = call_result_to_value(fn_ctx, &registered);
-        if environment.is_some() {
+        if symbol == "ntsc_callback_i64_scope" {
             scoped.push(key);
         }
         abi.push(key.into());
@@ -1214,7 +1323,7 @@ pub(crate) fn emit_call<'ctx>(
         );
         for (i, arg) in arguments.iter().enumerate() {
             if let Expr::Lambda { span, .. } = arg
-                && indices.contains(&(i + offset))
+                && indices.contains_key(&(i + offset))
             {
                 fn_ctx.allowed_callbacks.push(*span);
             }

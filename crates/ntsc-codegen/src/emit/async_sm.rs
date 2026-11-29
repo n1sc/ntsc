@@ -1674,13 +1674,9 @@ pub(crate) fn emit_await_suspend<'ctx>(
                 .module
                 .add_function(&bridge, fn_ty, Some(inkwell::module::Linkage::External))
         });
-        let values: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> = args
-            .iter()
-            .map(|a| coerce_to_i64(fn_ctx, a.value).map(Into::into))
-            .collect::<Result<_, _>>()?;
-        let call = fn_ctx
-            .builder
-            .build_call(function, &values, "rust_async_new")?;
+        let values =
+            super::call::rust_abi_arguments(fn_ctx, &crate_name, fn_name, arguments, &args, false)?;
+        let call = values.call(fn_ctx, function)?;
         let handle = call_result_to_value(fn_ctx, &call).into_int_value();
         fn_ctx.builder.build_store(child_slot, handle)?;
         let poll = fn_ctx

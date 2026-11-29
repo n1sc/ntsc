@@ -411,6 +411,7 @@ fn scalar_bridges_work_from_neutron_in_direct_and_awaited_calls() {
         pub struct Item(i64);
         pub fn select<A, B>(_: A, first: B, _: A) -> B { first }
         pub fn apply(n: i64, f: &dyn Fn(i64) -> i64) -> i64 { f(f(n)) }
+        pub fn on_worker(f: impl Fn(i64, i64) -> i64 + Send + Sync) -> i64 { f(20, 22) }
         impl Item { pub fn apply(&self, f: &mut dyn FnMut(i64) -> i64) -> i64 { f(self.0) } }
         pub fn second<T>(_: T, b: T) -> T { b }
         impl Item { pub fn identity<T>(&self, input: T) -> T { input } }
@@ -512,6 +513,8 @@ fn scalar_bridges_work_from_neutron_in_direct_and_awaited_calls() {
             var int async_item = await @scalar_api.EXAMPLE_async()
             say(@scalar_api.Item_fmt(async_item))
             var int x = -9
+            var int worker_sum = await @scalar_api.on_worker_async(fun(int a, int b) -> int { return a + b })
+            say("" + worker_sum)
             var int inferred = await @scalar_api.second_async(5, x)
             say("" + inferred)
             say(@scalar_api.unicode(128578))
@@ -534,7 +537,7 @@ fn scalar_bridges_work_from_neutron_in_direct_and_awaited_calls() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
-    assert!(stdout.ends_with("17\n7\n20\n32\n31\n-12\ngeneric bool\ngeneric string\n-1.5\nitem 42\n2a\nstart text bytes\nrendered\nwrite error\ntuple overflow\nconstant overflow\nitem 42\nitem 42\n-9\n128578\ninvalid scalar\nout of range\n-41\n-2.5\nenabled\nerror\noverflow\nasync integer\nasync float\nasync enabled\n"), "{stdout}");
+    assert!(stdout.ends_with("17\n7\n20\n32\n31\n-12\ngeneric bool\ngeneric string\n-1.5\nitem 42\n2a\nstart text bytes\nrendered\nwrite error\ntuple overflow\nconstant overflow\nitem 42\nitem 42\n42\n-9\n128578\ninvalid scalar\nout of range\n-41\n-2.5\nenabled\nerror\noverflow\nasync integer\nasync float\nasync enabled\n"), "{stdout}");
     assert!(!stderr.contains("memory leak detected"), "{stderr}");
 
     let refreshed = run_with(
@@ -692,6 +695,34 @@ fn scoped_rust_expressions_and_sessions_run_through_the_cli() {
         pub unsafe fn promised(n: i64) -> i64 { n + 1 }
         pub unsafe fn first(values: &[i64]) -> i64 { *values.get_unchecked(0) }
         pub fn twice(n: i64, f: &mut dyn FnMut(i64) -> i64) -> i64 { f(n) + f(n) }
+        pub fn smaller<T>(a: T, b: T) -> T where T: Ord + Copy { if a < b { a } else { b } }
+        pub fn mixed<F>(callback: F) -> String where F: FnOnce(&str, f32, bool) -> String {
+            callback("mix", 1.5, true)
+        }
+        type Stored = Box<dyn Fn(i64, i64) -> i64 + Send + Sync>;
+        static SAVED: std::sync::Mutex<Option<Stored>> = std::sync::Mutex::new(None);
+        pub fn save(f: Box<dyn Fn(i64, i64) -> i64 + Send + Sync>) { *SAVED.lock().unwrap() = Some(f); }
+        pub fn fire() -> i64 {
+            let f = SAVED.lock().unwrap().take().unwrap();
+            std::thread::spawn(move || f(12, 3)).join().unwrap()
+        }
+        pub fn signal(callback: impl Fn()) { callback() }
+        pub fn bit(callback: &dyn Fn(i32, i32) -> bool) -> bool { callback(2, 3) }
+        pub fn scale(callback: &mut dyn FnMut(f64) -> f32) -> f32 { callback(1.25) }
+        pub struct Page(i64);
+        impl Page {
+            pub fn number(&self) -> i64 { self.0 }
+            pub fn set(&mut self, number: i64) { self.0 = number; }
+        }
+        pub struct Document(Page);
+        impl Document {
+            pub fn new() -> Self { Self(Page(7)) }
+            pub fn page(&self) -> &Page { &self.0 }
+            pub fn edit(&mut self) -> &mut Page { &mut self.0 }
+            pub fn lookup(&self, yes: bool) -> Option<&Page> { yes.then_some(&self.0) }
+            pub fn checked(&self) -> Result<&Page, ()> { Ok(&self.0) }
+        }
+        pub fn first_page(doc: &Document) -> &Page { &doc.0 }
         pub struct Book(String);
         static DROPS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         impl Drop for Book { fn drop(&mut self) { DROPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst); } }
@@ -721,9 +752,44 @@ fn scoped_rust_expressions_and_sessions_run_through_the_cli() {
     };
     let program = r##"
         use @scope_api as api
+        fun product(int a, int b) -> int { return a * b }
+        fun width_of() -> int { return @api.size::<{ 1 << 9 }>() }
         fun main() {
-            say("" + @api.size::<{ 1 << 9 }>() as int)
-            say(@api.label!("size {}", 513) as string)
+            var int width = width_of()
+            var string title = @api.label!("size {}", 513)
+            say("" + width)
+            say(title)
+            @api.label!("discard {}", 0)
+            var string repeated = @api.repeat!["xy"; 2]
+            say(repeated)
+            var int visits = 0
+            @api.signal(fun() { visits = visits + 1 })
+            say(visits)
+            @api.signal(fun() {})
+            @api.save(product)
+            say(@api.fire())
+            var string suffix = "!"
+            say(@api.mixed(fun(string text, float f, bool yes) -> string {
+                if (yes && f > 1.0) { return text + suffix }
+                return text
+            }))
+            if (@api.bit(fun(int a, int b) -> bool { return a < b })) { say("ordered") }
+            var float gain = 2.0
+            if (@api.scale(fun(float v) -> float { return v * gain }) == 2.5) { say("scaled") }
+            var doc = @api.Document_new()
+            {
+                var editor = doc.edit()
+                editor.set(9)
+            }
+            var page = doc.page()
+            say(page.number())
+            var found = doc.lookup(true)
+            say(found.number())
+            var checked = doc.checked()
+            say(checked.number())
+            var first = @api.first_page(doc)
+            say(first.number())
+            say(@api.smaller(23, 17))
             unsafe { say("" + @api.promised(41) as int) }
             var array[int] raw = @api!(bytes, r"vec![255, 0]")
             say("" + @api!(int, r"i64::from(arg0[0])", raw))
@@ -762,7 +828,7 @@ fn scoped_rust_expressions_and_sessions_run_through_the_cli() {
         assert!(output.status.success(), "{stdout}\n{stderr}");
         assert!(
             stdout.ends_with(&format!(
-                "{}\nsize 513\n42\n255\nabab!\ncallback\ncallback\n8\n5\nowned\n5\n111\n2\n65\n68\ndone\nclosed\n42\n",
+                "{}\nsize 513\nxyxy\n1\n36\nmix!\nordered\nscaled\n9\n9\n9\n9\n17\n42\n255\nabab!\ncallback\ncallback\n8\n5\nowned\n5\n111\n2\n65\n68\ndone\nclosed\n42\n",
                 1 << shift
             )),
             "{stdout}"
@@ -770,6 +836,19 @@ fn scoped_rust_expressions_and_sessions_run_through_the_cli() {
         assert!(!stderr.contains("memory leak detected"), "{stderr}");
     }
     for (source, diagnostic) in [
+        (
+            "var int off = 1; @scope_api.save(fun(int a, int b) -> int { return a + b + off })",
+            "noncapturing lambda",
+        ),
+        ("var x = @scope_api.size::<3>()", "use a typed binding"),
+        (
+            "var int x = 1 + @scope_api.size::<3>()",
+            "use a typed binding",
+        ),
+        (
+            "@scope_api.bit(fun(int a) -> bool { return true })",
+            "requires a Neutron lambda",
+        ),
         (
             r#"say("" + @scope_api.promised(1) as int)"#,
             "requires unsafe",

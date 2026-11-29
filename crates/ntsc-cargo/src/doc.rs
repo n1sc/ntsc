@@ -304,8 +304,18 @@ fn friendly_type(label: &str) -> String {
     {
         return format!("array[{}]", friendly_type(inner));
     }
+    if let Some((params, output)) = label
+        .strip_prefix("static ")
+        .unwrap_or(label)
+        .strip_prefix("fn(")
+        .and_then(|s| s.split_once(")->"))
+    {
+        return format!(
+            "fun({}) -> {output}",
+            params.split(',').collect::<Vec<_>>().join(", ")
+        );
+    }
     match label {
-        "fn(int)->int" => "fun(int) -> int".to_owned(),
         "bytes" => "string (bytes)".to_owned(),
         "" => "unknown".to_owned(),
         _ => label.to_owned(),

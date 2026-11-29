@@ -114,7 +114,44 @@ struct RustValueVariant {
     bridge: String,
 }
 
-type RustCallbackArgs = (usize, Vec<usize>);
+#[derive(Debug, Clone, PartialEq)]
+struct RustCallbackParam {
+    signature: Ty,
+    persistent: bool,
+}
+type RustCallbackArgs = (usize, HashMap<usize, RustCallbackParam>);
+
+fn export_callback_type(label: &str) -> Option<RustCallbackParam> {
+    fn scalar(label: &str) -> Option<Ty> {
+        match label {
+            "int" => Some(Ty::Int),
+            "float" => Some(Ty::Float),
+            "bool" => Some(Ty::Bool),
+            "string" => Some(Ty::String),
+            _ => None,
+        }
+    }
+    let persistent = label.starts_with("static ");
+    let label = label.strip_prefix("static ").unwrap_or(label);
+    let (inputs, output) = label.strip_prefix("fn(")?.split_once(")->")?;
+    let params = if inputs.is_empty() {
+        Vec::new()
+    } else {
+        inputs.split(',').map(scalar).collect::<Option<Vec<_>>>()?
+    };
+    let result = if output == "void" {
+        Ty::Void
+    } else {
+        scalar(output)?
+    };
+    Some(RustCallbackParam {
+        signature: Ty::Function {
+            params,
+            return_type: Box::new(result),
+        },
+        persistent,
+    })
+}
 
 thread_local! {
     static RUST_CALLBACK_ARGS: RefCell<HashMap<RustOriginKey, RustCallbackArgs>> = RefCell::new(HashMap::new());
@@ -467,10 +504,10 @@ fn parse_export_functions(content: &str) -> Vec<ExportFn> {
             });
             let callback_args = entry.get("params").and_then(|params| {
                 let params = params.as_array()?;
-                let positions: Vec<_> = params
+                let positions: HashMap<_, _> = params
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, p)| (p.get("type")?.as_str()? == "fn(int)->int").then_some(i))
+                    .filter_map(|(i, p)| Some((i, export_callback_type(p.get("type")?.as_str()?)?)))
                     .collect();
                 (!positions.is_empty()).then_some((params.len(), positions))
             });

@@ -600,6 +600,24 @@ pub extern "C" fn ntsc_shared_object_put(
     registry::shared_object_put(ptr, drop_fn, tag)
 }
 
+/// Transfer a live receiver borrow to a handle for its returned reference.
+///
+/// # Safety
+///
+/// The caller must own one matching receiver borrow. The pointer must denote
+/// a properly tagged value valid for the lifetime of that borrow. A successful
+/// transfer consumes the borrow. A failed transfer leaves it with the caller.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ntsc_shared_object_project(
+    parent: i64,
+    ptr: *mut std::ffi::c_void,
+    tag: u64,
+    exclusive: bool,
+    writable: bool,
+) -> i64 {
+    registry::shared_object_project(parent, ptr, tag, exclusive, writable)
+}
+
 /// Borrow the shared value behind `id` after checking `tag`: retains and
 /// returns its pointer (null on mismatch). The caller must call
 /// `ntsc_shared_object_release` after use.
@@ -1035,24 +1053,22 @@ pub extern "C" fn ntsc_async_sleep_poll(id: i64) -> i8 {
 }
 
 type IntCallback = extern "C" fn(i64) -> i64;
-thread_local! {
-    // Noncapturing Neutron lambdas have static code addresses. Reuse one
-    // key per function on this thread, including across reentrant calls.
-    static INT_CALLBACKS: std::cell::RefCell<Vec<IntCallback>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+// Only compiled functions with no stack environment enter this table. A Rust
+// caller can keep the key or invoke it on a different thread. Release the lock
+// before calling Neutron so a callback can register and invoke another one.
+static INT_CALLBACKS: std::sync::Mutex<Vec<IntCallback>> = std::sync::Mutex::new(Vec::new());
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ntsc_callback_i64_register(function: IntCallback) -> i64 {
-    INT_CALLBACKS.with_borrow_mut(|callbacks| {
-        if let Some(i) = callbacks
-            .iter()
-            .position(|f| std::ptr::fn_addr_eq(*f, function))
-        {
-            return (i + 1) as i64;
-        }
-        callbacks.push(function);
-        callbacks.len() as i64
-    })
+    let mut callbacks = INT_CALLBACKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = callbacks
+        .iter()
+        .position(|f| std::ptr::fn_addr_eq(*f, function))
+    {
+        return (i + 1) as i64;
+    }
+    callbacks.push(function);
+    callbacks.len() as i64
 }
 
 type ScopedCallback = extern "C" fn(i64, *mut std::ffi::c_void) -> i64;
@@ -1089,7 +1105,13 @@ pub extern "C" fn ntsc_callback_i64_invoke(key: i64, value: i64) -> i64 {
     let callback = usize::try_from(key)
         .ok()
         .and_then(|i| i.checked_sub(1))
-        .and_then(|i| INT_CALLBACKS.with_borrow(|callbacks| callbacks.get(i).copied()));
+        .and_then(|i| {
+            INT_CALLBACKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(i)
+                .copied()
+        });
     match callback {
         Some(function) if ntsc_exception_pending() == 0 => function(value),
         Some(_) => 0,
@@ -1840,6 +1862,21 @@ mod tests {
         assert_eq!(taken, borrowed);
         assert_eq!(ntsc_exception_pending(), 0);
         ntsc_string_drop(taken);
+    }
+
+    #[test]
+    fn noncapturing_callback_registration_survives_a_thread_handoff() {
+        extern "C" fn double(n: i64) -> i64 {
+            n * 2
+        }
+        let key = ntsc_callback_i64_register(double);
+        let result = std::thread::spawn(move || {
+            assert_eq!(ntsc_callback_i64_register(double), key);
+            ntsc_callback_i64_invoke(key, 21)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(result, 42);
     }
 
     #[test]

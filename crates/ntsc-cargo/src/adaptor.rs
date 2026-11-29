@@ -150,11 +150,151 @@ pub enum Skip {
     Unsupported(String),
 }
 
+/// Concrete input and output words of a synchronous Rust closure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallbackSignature {
+    inputs: Vec<&'static str>,
+    output: &'static str,
+    persistent: bool,
+    boxed: bool,
+}
+
+fn callback_label(ty: &str) -> &'static str {
+    match ty {
+        "bool" => "bool",
+        "f32" | "f64" => "float",
+        "String" | "&str" => "string",
+        "()" => "void",
+        _ => "int",
+    }
+}
+
+impl CallbackSignature {
+    fn label(&self) -> String {
+        let inputs = self
+            .inputs
+            .iter()
+            .map(|ty| callback_label(ty))
+            .collect::<Vec<_>>()
+            .join(",");
+        let lifetime = if self.persistent { "static " } else { "" };
+        format!("{lifetime}fn({inputs})->{}", callback_label(self.output))
+    }
+
+    fn closure(&self, key: &str) -> String {
+        let mut params = Vec::new();
+        let mut setup = Vec::new();
+        let mut cleanup = Vec::new();
+        let direct = self.inputs.len() == 1
+            && callback_label(self.inputs[0]) == "int"
+            && callback_label(self.output) == "int";
+        if !direct {
+            setup.push(format!(
+                "let frame = ntsc_array_new_typed(8, {}, 0);",
+                self.inputs.len()
+            ));
+            cleanup.push("ntsc_array_drop(frame);".to_owned());
+        }
+        for (i, &ty) in self.inputs.iter().enumerate() {
+            let arg = format!("v{i}");
+            params.push(format!("{arg}: {ty}"));
+            let word = match callback_label(ty) {
+                "float" => format!("f64::from({arg}).to_bits() as i64"),
+                "string" => {
+                    setup.push(format!(
+                        "let text{i} = _ntsc_str_to_handle({arg}.as_ref());"
+                    ));
+                    cleanup.push(format!("ntsc_string_drop(text{i});"));
+                    format!("text{i}")
+                }
+                "int" => format!(
+                    r#"i64::try_from({arg}).expect("Rust callback argument exceeds Neutron int range")"#
+                ),
+                _ => format!("i64::from({arg})"),
+            };
+            // Do checked conversions before allocating any temporary handles.
+            if callback_label(ty) == "int" {
+                setup.insert(0, format!("let {arg} = {word};"));
+            }
+            let word = if callback_label(ty) == "int" {
+                arg
+            } else {
+                word
+            };
+            if direct {
+                setup.push(format!("let frame = {word};"));
+            } else {
+                setup.push(format!("ntsc_array_push(frame, {word});"));
+            }
+        }
+        let output = match callback_label(self.output) {
+            "void" => "()".to_owned(),
+            "bool" => "answer != 0".to_owned(),
+            "float" => format!("f64::from_bits(answer as u64) as {}", self.output),
+            "string" => {
+                "{ let s = _ntsc_handle_to_string(answer); ntsc_string_drop(answer); s }".to_owned()
+            }
+            _ => format!(
+                r#"{}::try_from(answer).expect("Neutron callback result exceeds Rust integer range")"#,
+                self.output
+            ),
+        };
+        if self.persistent {
+            // A detached Rust thread has its own Neutron exception slot. Surface
+            // exceptions on the invoking Rust stack before that thread returns.
+            cleanup.push(
+                r#"if ntsc_exception_pending() != 0 {
+                let message = ntsc_exception_take_message();
+                let text = _ntsc_handle_to_string(message);
+                ntsc_string_drop(message);
+                panic!("{}", text);
+            }"#
+                .into(),
+            );
+        }
+        let mut closure = format!(
+            "move |{}| unsafe {{ {} let answer = ntsc_callback_i64_invoke({key}, frame); {} {output} }}",
+            params.join(", "),
+            setup.join(" "),
+            cleanup.join(" ")
+        );
+        if self.boxed {
+            closure = format!("Box::new({closure})");
+        }
+        format!("let mut {key} = {closure};")
+    }
+}
+
+fn persist_async_callbacks(params: &mut [ParamKind]) {
+    for kind in params {
+        match kind {
+            ParamKind::IntCallback => {
+                *kind = ParamKind::FunctionCallback(CallbackSignature {
+                    inputs: vec!["i64"],
+                    output: "i64",
+                    persistent: true,
+                    boxed: false,
+                })
+            }
+            ParamKind::FunctionCallback(sig) => sig.persistent = true,
+            _ => {}
+        }
+    }
+}
+
+fn is_function_callback(kind: &ParamKind) -> bool {
+    matches!(
+        kind,
+        ParamKind::IntCallback | ParamKind::FunctionCallback(_)
+    )
+}
+
 /// A tier-1 parameter type, mapped from the dependency's real signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParamKind {
     /// A synchronous borrowed Fn or FnMut taking and returning i64.
     IntCallback,
+    FunctionCallback(CallbackSignature),
     /// `String` / `&str` — read from a string handle.
     Str,
     /// `Vec<u8>` / `&[u8]` / `[u8]` — read from the raw bytes of a string
@@ -356,6 +496,13 @@ impl From<&str> for ObjectType {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectionReturn {
+    Direct,
+    Option,
+    Result,
+}
+
 /// A tier-1 return type, mapped from the dependency's real signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetKind {
@@ -413,6 +560,13 @@ pub enum RetKind {
     /// A synchronous borrowed receiver returned by identity, retained as an
     /// owned handle. No reference to Rust storage crosses the boundary.
     SelfRef(ObjectType),
+    /// A child reference tied to the receiver. The registry holds its borrow until drop.
+    Projection {
+        object: ObjectType,
+        exclusive: bool,
+        writable: bool,
+        container: ProjectionReturn,
+    },
     /// `Result<Struct, E>` — stores on `Ok`, throws a generic error on
     /// `Err`.
     ResultObject(ObjectType),
@@ -666,7 +820,7 @@ pub fn emit_adaptor_from_source(
 /// output changes in a way that `API_METADATA_SCHEMA_VERSION` does not already
 /// capture — new marshalling rules, bridge templates, or type-tag encodings —
 /// so adaptors cached by the previous generator are re-emitted.
-pub const ADAPTOR_EMIT_REVISION: u32 = 12;
+pub const ADAPTOR_EMIT_REVISION: u32 = 13;
 
 /// FNV-1a fingerprint of every input that shapes a generated adaptor: the
 /// crate's identity and resolved features, a digest of its source tree (so an
@@ -818,6 +972,7 @@ fn foreign_owners(discovered: &DiscoveredApi) -> std::collections::BTreeSet<Stri
             RetKind::Object(obj)
             | RetKind::OptionObject(obj)
             | RetKind::ObjectClone(obj)
+            | RetKind::Projection { object: obj, .. }
             | RetKind::SelfRef(obj)
             | RetKind::ResultObject(obj) => owners.extend(obj.owner.clone()),
             RetKind::Array(elem) | RetKind::OptionArray(elem) | RetKind::ResultArray(elem) => {
@@ -868,6 +1023,7 @@ fn function_owners(func: &Func) -> std::collections::BTreeSet<String> {
         RetKind::Object(obj)
         | RetKind::OptionObject(obj)
         | RetKind::ObjectClone(obj)
+        | RetKind::Projection { object: obj, .. }
         | RetKind::SelfRef(obj)
         | RetKind::ResultObject(obj) => owners.extend(obj.owner.clone()),
         RetKind::Array(elem) | RetKind::OptionArray(elem) | RetKind::ResultArray(elem) => {
@@ -1315,6 +1471,7 @@ extern \"C\" {
     fn ntsc_string_to_bytes(handle: i64, out_buf: *mut u8, max_len: i64) -> i64;
     fn ntsc_string_from_bytes(ptr: *const u8, len: i64) -> i64;
     fn ntsc_array_new_typed(elem_size: i64, initial_capacity: i64, string_elements: i8) -> i64;
+    fn ntsc_array_drop(id: i64);
     fn ntsc_array_len(id: i64) -> i64;
     fn ntsc_array_get(id: i64, index: i64) -> i64;
     fn ntsc_array_push(id: i64, elem: i64) -> i64;
@@ -1335,6 +1492,7 @@ extern \"C\" {
     fn ntsc_shared_object_tag_text(id: u64, out: *mut u8, cap: i64) -> i64;
     fn ntsc_shared_object_tag_of(handle: i64) -> u64;
     fn ntsc_shared_object_put(ptr: *mut std::ffi::c_void, drop_fn: Option<extern \"C\" fn(*mut std::ffi::c_void)>, tag: u64) -> i64;
+    fn ntsc_shared_object_project(parent: i64, ptr: *mut std::ffi::c_void, tag: u64, exclusive: bool, writable: bool) -> i64;
     fn ntsc_shared_object_borrow(handle: i64, tag: u64) -> *mut std::ffi::c_void;
     fn ntsc_shared_object_borrow_mut(handle: i64, tag: u64) -> *mut std::ffi::c_void;
     fn ntsc_shared_object_release_mut(handle: i64);
@@ -1536,6 +1694,15 @@ unsafe fn _ntsc_tag(text: &str) -> u64 {
     ntsc_shared_object_tag(text.as_ptr(), text.len() as i64)
 }
 
+// A projected value can be read through more than one shared handle. Its
+// concrete type must also be valid outside the generated method's stack frame.
+fn _ntsc_project_ptr<T: Send + Sync + 'static>(value: &T) -> *mut std::ffi::c_void {
+    std::ptr::from_ref(value).cast_mut().cast()
+}
+fn _ntsc_project_mut_ptr<T: Send + Sync + 'static>(value: &mut T) -> *mut std::ffi::c_void {
+    std::ptr::from_mut(value).cast()
+}
+
 #[allow(unsafe_code)]
 unsafe fn _ntsc_shared_put<T: Send + 'static>(value: T, tag_text: &str) -> i64 {
     extern \"C\" fn drop_box<U>(ptr: *mut std::ffi::c_void) {
@@ -1729,7 +1896,9 @@ fn callback_param_ty(ctx: &EmitCtx<'_>, kind: &ParamKind, rf: ParamRef) -> Strin
         ParamKind::Object(obj) => object_wrapped_expr(ctx, obj),
         // Nested callbacks never reach the emitter: the inventory skips
         // methods with callback-typed parameters.
-        ParamKind::IntCallback | ParamKind::Callback(_) => "i64".to_string(),
+        ParamKind::IntCallback | ParamKind::FunctionCallback(_) | ParamKind::Callback(_) => {
+            "i64".to_string()
+        }
     };
     match rf {
         ParamRef::Owned => owned,
@@ -1803,7 +1972,9 @@ fn callback_marshal_arg(ctx: &EmitCtx<'_>, index: usize, kind: &ParamKind, rf: P
                 "match {arg} {{ None => 0, Some(v) => unsafe {{ _ntsc_shared_put(v, \"{tag}\") }} }}"
             )
         }
-        (ParamKind::IntCallback | ParamKind::Callback(_), _) => "0".to_string(),
+        (ParamKind::IntCallback | ParamKind::FunctionCallback(_) | ParamKind::Callback(_), _) => {
+            "0".to_string()
+        }
     }
 }
 
@@ -2039,8 +2210,18 @@ fn emit_callback_bridges(ctx: &EmitCtx<'_>, callbacks: &[CallbackBridge]) -> Str
 fn offload_alias(func: &Func) -> bool {
     !func.is_async
         && !func.is_field
+        && !matches!(func.ret, RetKind::Projection { .. })
         && !func.name.ends_with("_async")
-        && !func.params.contains(&ParamKind::IntCallback)
+        && !func.params.iter().any(|kind| {
+            matches!(
+                kind,
+                ParamKind::IntCallback
+                    | ParamKind::FunctionCallback(CallbackSignature {
+                        persistent: false,
+                        ..
+                    })
+            )
+        })
 }
 
 fn packs_async_scalar(ret: &RetKind) -> bool {
@@ -2298,6 +2479,7 @@ fn bridge_fn(ctx: &EmitCtx<'_>, func: &Func, name: &str) -> String {
             )),
             // The callback key is passed through as-is; the generated
             // `__NtscCb_<T>::new(key)` wrapper is built at the call site.
+            ParamKind::FunctionCallback(signature) => arg_setup.push(signature.closure(&an)),
             ParamKind::IntCallback => arg_setup.push(format!("let mut {an} = move |value: i64| unsafe {{ ntsc_callback_i64_invoke({an}, value) }};")),
             ParamKind::Callback(_) => {}
         }
@@ -2607,6 +2789,20 @@ fn marshal_ret(ctx: &EmitCtx<'_>, ret: &RetKind, func_name: &str) -> String {
         ),
         RetKind::Object(path) => object_put(path, "result"),
         RetKind::ObjectClone(path) => object_put(path, "result.clone()"),
+        RetKind::Projection { object, exclusive, writable, container } => {
+            let tag = object_tag(ctx, object);
+            let ty = object_wrapped_expr(ctx, object);
+            let pointer = if *writable { "_ntsc_project_mut_ptr" } else { "_ntsc_project_ptr" };
+            let project = format!(r#"{{ let ptr = {pointer}::<{ty}>(result);
+                let child = unsafe {{ ntsc_shared_object_project(a0, ptr, _ntsc_tag("{tag}"), {exclusive}, {writable}) }};
+                if child == 0 {{ unsafe {{ _ntsc_throw_text("could not retain the Rust receiver borrow") }} }}
+                else {{ std::mem::forget(_a0_borrow); child }} }}"#);
+            match container {
+                ProjectionReturn::Direct => project,
+                ProjectionReturn::Option => format!("match result {{ Some(result) => {project}, None => 0 }}"),
+                ProjectionReturn::Result => format!("match result {{ Ok(result) => {project}, Err(__e) => {} }}", result_err_throw(func_name, debug_err)),
+            }
+        }
         RetKind::SelfRef(_) => "if std::ptr::eq(std::ptr::from_ref(&*result), __ntsc_receiver_ptr) { unsafe { ntsc_shared_object_retain(a0) } } else { unsafe { _ntsc_throw_text(\"borrowed return does not refer to the receiver\") } }".into(),
         RetKind::ResultObject(path) => format!(
             "match result {{ Ok(v) => {}, Err(__e) => {}, }}",
@@ -2786,6 +2982,8 @@ fn export_manifest_content(
                     .cloned()
                     .unwrap_or_else(|| format!("arg{}", index + 1)),
                 help: match kind {
+                    ParamKind::FunctionCallback(sig) if sig.persistent => Some(format!("Pass a named Neutron function or a noncapturing lambda matching {}. Rust can keep it after this call.", sig.label())),
+                    ParamKind::FunctionCallback(sig) => Some(format!("Pass a named Neutron function or an inline lambda matching {}. Lambda captures last for this call.", sig.label())),
                     ParamKind::IntCallback => Some("Pass an inline Neutron lambda, for example fun(int n) -> int { return n + offset }. It may capture local numbers, booleans and read-only text.".into()),
                     ParamKind::Char => Some("Unicode scalar value as an integer.".into()),
                     ParamKind::Duration => Some("Duration in milliseconds.".into()),
@@ -2822,6 +3020,10 @@ fn export_manifest_content(
                     .trim_end()
                     .into(),
                 )
+            } else if let RetKind::Projection { exclusive, writable, .. } = func.ret {
+                let access = if writable { "mutable" } else { "read-only" };
+                let parent = if exclusive { "The source object remains exclusively borrowed until the last child handle is dropped." } else { "The source object stays alive and shared until the last child handle is dropped." };
+                Some(format!("Returns a {access} child handle. {parent}\n\n{}", func.doc).trim_end().into())
             } else if func.doc.is_empty() {
                 None
             } else {
@@ -2952,6 +3154,7 @@ pub(crate) fn param_type_name(kind: &ParamKind) -> String {
         ParamKind::Duration => "int".into(),
         ParamKind::Object(obj) => format!("object[{}]", obj.path),
         ParamKind::IntCallback => "fn(int)->int".into(),
+        ParamKind::FunctionCallback(signature) => signature.label(),
         ParamKind::Callback(trait_path) => format!("callback[{trait_path}]"),
     }
 }
@@ -2979,6 +3182,7 @@ pub(crate) fn ret_origin(ret: &RetKind) -> Option<String> {
         RetKind::Object(obj)
         | RetKind::OptionObject(obj)
         | RetKind::ObjectClone(obj)
+        | RetKind::Projection { object: obj, .. }
         | RetKind::SelfRef(obj)
         | RetKind::ResultObject(obj) => obj.owner.clone(),
         RetKind::Array(elem) | RetKind::OptionArray(elem) | RetKind::ResultArray(elem) => {
@@ -3054,6 +3258,16 @@ pub(crate) fn ret_type_name(kind: &RetKind) -> String {
         }
         RetKind::Object(obj) => format!("object[{}]", obj.path),
         RetKind::ObjectClone(obj) | RetKind::SelfRef(obj) => format!("object[{}]", obj.path),
+        RetKind::Projection {
+            object, container, ..
+        } => {
+            let inner = format!("object[{}]", object.path);
+            match container {
+                ProjectionReturn::Direct => inner,
+                ProjectionReturn::Option => format!("option[{inner}]"),
+                ProjectionReturn::Result => format!("result[{inner}]"),
+            }
+        }
         RetKind::ResultObject(obj) => format!("result[object[{}]]", obj.path),
         RetKind::Int(_) | RetKind::Char => "int".into(),
         RetKind::Bool => "bool".into(),
@@ -3976,6 +4190,8 @@ fn discover_with_output(
                     &mut additional,
                     func,
                     &fn_item.sig,
+                    &module_path,
+                    &collector.index,
                 );
             }
             _ => {
@@ -4294,7 +4510,9 @@ fn discover_with_output(
                     }
                     RetKind::Object(path.clone())
                 }
-                ParamKind::Callback(_) | ParamKind::IntCallback => continue,
+                ParamKind::Callback(_)
+                | ParamKind::IntCallback
+                | ParamKind::FunctionCallback(_) => continue,
             };
             collector.functions.push(Func {
                 generic_args: Vec::new(),
@@ -4811,6 +5029,7 @@ enum UseEdge {
 /// are reachable from the root through `pub mod` chains.
 #[derive(Default)]
 struct CrateIndex {
+    declared_traits: std::collections::HashSet<(Vec<String>, String)>,
     scalar_trait_inputs: HashMap<(Vec<String>, String), Option<ParamKind>>,
     /// Public type names defined per module path (root = `[]`).
     pub_types: HashMap<Vec<String>, std::collections::HashSet<String>>,
@@ -5696,6 +5915,9 @@ impl FnCollector {
                     }
                 }
                 syn::Item::Trait(trait_item) => {
+                    self.index
+                        .declared_traits
+                        .insert((module_path.clone(), trait_item.ident.to_string()));
                     if matches!(trait_item.vis, syn::Visibility::Public(_)) {
                         // A trait is a type name for import resolution
                         // (`impl Inspect for X` through `use ...::Inspect`).
@@ -7196,19 +7418,24 @@ fn classify_fn(
         param_ref.push(ref_kind);
     }
 
-    let (ret, returns_future) = classify_function_ret(
+    let normal = classify_function_ret(
         &fn_item.sig.output,
         &concretized,
         known_types,
         clone_types,
         index,
-    )
-    .or_else(|| display_return(&fn_item.sig.output, module_path, index))?;
+    );
+    let projection = match params.as_slice() {
+        [ParamKind::Object(_)] => {
+            project_return(&fn_item.sig, param_ref[0], None, known_types, index)
+        }
+        _ => None,
+    };
+    let (ret, returns_future) = choose_borrowed_return(normal, projection)
+        .or_else(|| display_return(&fn_item.sig.output, module_path, index))?;
 
-    if (fn_item.sig.asyncness.is_some() || returns_future)
-        && params.contains(&ParamKind::IntCallback)
-    {
-        return None;
+    if fn_item.sig.asyncness.is_some() || returns_future {
+        persist_async_callbacks(&mut params);
     }
     Some(Func {
         generic_args: Vec::new(),
@@ -7660,19 +7887,21 @@ fn classify_impl(
         } else {
             None
         };
+        let normal = classify_impl_function_ret(
+            &fn_item.sig.output,
+            &struct_name,
+            &type_path,
+            &concretized,
+            known_types,
+            clone_types,
+            index,
+        );
+        let projection = receiver.and_then(|borrow| {
+            project_return(&fn_item.sig, borrow, Some(&type_path), known_types, index)
+        });
         let Some((ret, returns_future)) = receiver_ret
             .or_else(|| into_future_ret.map(|ret| (ret, true)))
-            .or_else(|| {
-                classify_impl_function_ret(
-                    &fn_item.sig.output,
-                    &struct_name,
-                    &type_path,
-                    &concretized,
-                    known_types,
-                    clone_types,
-                    index,
-                )
-            })
+            .or_else(|| choose_borrowed_return(normal, projection))
             .or_else(|| display_return(&fn_item.sig.output, module_path, index))
         else {
             unsupported.push(impl_unsupported(
@@ -7685,17 +7914,8 @@ fn classify_impl(
             continue;
         };
 
-        if (fn_item.sig.asyncness.is_some() || returns_future)
-            && params.contains(&ParamKind::IntCallback)
-        {
-            unsupported.push(impl_unsupported(
-                bridge_name,
-                bridge_path,
-                crate::metadata::ApiStatus::Unsupported,
-                "borrowed Neutron callbacks require a synchronous Rust call",
-                render_sig(&fn_item.sig),
-            ));
-            continue;
+        if fn_item.sig.asyncness.is_some() || returns_future {
+            persist_async_callbacks(&mut params);
         }
         if let Some(ref_kind) = receiver {
             // Method: the receiver becomes the leading object handle,
@@ -7743,6 +7963,8 @@ fn classify_impl(
                 is_unsafe: fn_item.sig.unsafety.is_some(),
             },
             &fn_item.sig,
+            module_path,
+            index,
         );
     }
     (out, unsupported)
@@ -8206,6 +8428,81 @@ fn module_exports(
     result
 }
 
+fn choose_borrowed_return(
+    normal: Option<(RetKind, bool)>,
+    projection: Option<RetKind>,
+) -> Option<(RetKind, bool)> {
+    if matches!(
+        projection,
+        Some(
+            RetKind::Projection { writable: true, .. }
+                | RetKind::Projection {
+                    container: ProjectionReturn::Result,
+                    ..
+                }
+        )
+    ) {
+        return projection.map(|ret| (ret, false));
+    }
+    normal.or_else(|| projection.map(|ret| (ret, false)))
+}
+
+/// The first argument is a live registry borrow. Rust's method elision rule ties
+/// an elided output to self. For a free function we require a sole object input.
+fn project_return(
+    sig: &syn::Signature,
+    borrow: ParamRef,
+    receiver_path: Option<&str>,
+    known_types: Option<&HashMap<String, String>>,
+    index: &CrateIndex,
+) -> Option<RetKind> {
+    if sig.asyncness.is_some() {
+        return None;
+    }
+    let exclusive = match borrow {
+        ParamRef::Ref => false,
+        ParamRef::MutRef => true,
+        _ => return None,
+    };
+    let syn::ReturnType::Type(_, output) = &sig.output else {
+        return None;
+    };
+    let (target, container) = match output.as_ref() {
+        syn::Type::Path(path) => {
+            let segment = path.path.segments.last()?;
+            let container = match segment.ident.to_string().as_str() {
+                "Option" => ProjectionReturn::Option,
+                "Result" => ProjectionReturn::Result,
+                _ => return None,
+            };
+            (first_type_arg(type_args(segment)?)?, container)
+        }
+        ty => (ty, ProjectionReturn::Direct),
+    };
+    let syn::Type::Reference(reference) = target else {
+        return None;
+    };
+    if sig.inputs.len() != 1 && (receiver_path.is_none() || reference.lifetime.is_some()) {
+        return None;
+    }
+    let writable = reference.mutability.is_some();
+    if writable && !exclusive {
+        return None;
+    }
+    let (owner, path) = object_base(&reference.elem, receiver_path, known_types, index)?;
+    let object = ObjectType {
+        owner,
+        path,
+        wrapper: ObjectWrapper::Plain,
+    };
+    Some(RetKind::Projection {
+        object,
+        exclusive,
+        writable,
+        container,
+    })
+}
+
 /// Classify a return type in an impl context, where the impl's type,
 /// `Self`, and every other root-nameable type additionally bridge to an
 /// object handle.
@@ -8532,34 +8829,59 @@ fn writer_kind(
     }
 }
 
-/// No Send/Sync or static bounds: Rust may invoke this borrowed callback
-/// only on the calling thread while the Neutron call is active.
-fn borrowed_int_callback(ty: &syn::Type) -> Option<ParamRef> {
-    let syn::Type::Reference(reference) = ty else {
-        return None;
-    };
-    if reference
-        .lifetime
-        .as_ref()
-        .is_some_and(|lt| lt.ident == "static")
-    {
-        return None;
+/// Stack captures are valid only on the calling thread. An escaping or Send/Sync
+/// bound selects the process-wide ABI for noncapturing compiled functions.
+fn function_callback(
+    bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>,
+    borrow: ParamRef,
+    boxed: bool,
+    module: &[String],
+    index: &CrateIndex,
+) -> Option<ParamKind> {
+    let mut function = None;
+    let mut persistent = boxed;
+    for item in bounds {
+        match item {
+            syn::TypeParamBound::Lifetime(lifetime) if lifetime.ident == "static" => {
+                persistent = true
+            }
+            syn::TypeParamBound::Trait(bound)
+                if matches!(bound.modifier, syn::TraitBoundModifier::None) =>
+            {
+                let tail = bound.path.segments.last()?;
+                let name = tail.ident.to_string();
+                if matches!(name.as_str(), "Send" | "Sync") && tail.arguments.is_none() {
+                    let path = standard_trait_name(&bound.path, module, index);
+                    let marker = path.as_deref().is_some_and(|p| {
+                        matches!(
+                            p,
+                            "std::marker::Send"
+                                | "std::marker::Sync"
+                                | "core::marker::Send"
+                                | "core::marker::Sync"
+                        )
+                    }) || (path.is_none()
+                        && bound.path.is_ident(&tail.ident)
+                        && !index.declared_traits.contains(&(module.to_vec(), name)));
+                    if !marker {
+                        return None;
+                    }
+                    persistent = true;
+                } else if function.replace(bound).is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
     }
-    let syn::Type::TraitObject(obj) = reference.elem.as_ref() else {
-        return None;
-    };
-    if obj.bounds.len() != 1 {
-        return None;
-    }
-    let syn::TypeParamBound::Trait(bound) = obj.bounds.first()? else {
-        return None;
-    };
+    let bound = function?;
     let tail = bound.path.segments.last()?;
     let name = tail.ident.to_string();
-    if !matches!(name.as_str(), "Fn" | "FnMut")
-        || (name == "FnMut" && reference.mutability.is_none())
-    {
-        return None;
+    match name.as_str() {
+        "Fn" => {}
+        "FnMut" if borrow != ParamRef::Ref => {}
+        "FnOnce" if borrow == ParamRef::Owned => {}
+        _ => return None,
     }
     let path: Vec<_> = bound
         .path
@@ -8575,18 +8897,42 @@ fn borrowed_int_callback(ty: &syn::Type) -> Option<ParamRef> {
     let syn::PathArguments::Parenthesized(args) = &tail.arguments else {
         return None;
     };
-    let int = |ty: &syn::Type| matches!(ty, syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident("i64"));
-    if args.inputs.len() != 1
-        || !int(args.inputs.first()?)
-        || !matches!(&args.output, syn::ReturnType::Type(_, ty) if int(ty))
-    {
+    fn scalar(ty: &syn::Type) -> Option<&'static str> {
+        if let syn::Type::Reference(r) = ty
+            && r.mutability.is_none()
+            && matches!(&*r.elem, syn::Type::Path(p) if p.path.is_ident("str"))
+        {
+            return Some("&str");
+        }
+        let syn::Type::Path(p) = ty else { return None };
+        let name = p.path.get_ident()?;
+        [
+            "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
+            "bool", "f32", "f64", "String",
+        ]
+        .into_iter()
+        .find(|ty| name == *ty)
+    }
+    let inputs = args.inputs.iter().map(scalar).collect::<Option<Vec<_>>>()?;
+    let output = match &args.output {
+        syn::ReturnType::Default => "()",
+        syn::ReturnType::Type(_, ty) if matches!(ty.as_ref(), syn::Type::Tuple(t) if t.elems.is_empty()) => {
+            "()"
+        }
+        syn::ReturnType::Type(_, ty) => scalar(ty)?,
+    };
+    if output == "&str" {
         return None;
     }
-    Some(if reference.mutability.is_some() {
-        ParamRef::MutRef
-    } else {
-        ParamRef::Ref
-    })
+    if !persistent && inputs == ["i64"] && output == "i64" {
+        return Some(ParamKind::IntCallback);
+    }
+    Some(ParamKind::FunctionCallback(CallbackSignature {
+        inputs,
+        output,
+        persistent,
+        boxed,
+    }))
 }
 
 fn classify_call_param(
@@ -8596,8 +8942,44 @@ fn classify_call_param(
     known_types: Option<&HashMap<String, String>>,
     index: &CrateIndex,
 ) -> Option<(ParamKind, ParamRef)> {
-    if let Some(borrow) = borrowed_int_callback(ty) {
-        return Some((ParamKind::IntCallback, borrow));
+    let (inner, borrow) = match ty {
+        syn::Type::Reference(r) if !r.lifetime.as_ref().is_some_and(|lt| lt.ident == "static") => (
+            r.elem.as_ref(),
+            if r.mutability.is_some() {
+                ParamRef::MutRef
+            } else {
+                ParamRef::Ref
+            },
+        ),
+        _ => (ty, ParamRef::Owned),
+    };
+    let boxed = if borrow == ParamRef::Owned
+        && let syn::Type::Path(path) = inner
+        && path.qself.is_none()
+        && let Some(tail) = path.path.segments.last()
+        && tail.ident == "Box"
+        && (path.path.segments.len() == 1
+            || matches!(
+                standard_trait_name(&path.path, module, index).as_deref(),
+                Some("std::boxed::Box" | "alloc::boxed::Box")
+            ))
+        && let Some(args) = type_args(tail)
+        && args.args.len() == 1
+        && let Some(syn::Type::TraitObject(obj)) = first_type_arg(args)
+    {
+        Some(obj)
+    } else {
+        None
+    };
+    let bounds = match inner {
+        syn::Type::ImplTrait(t) => Some(&t.bounds),
+        syn::Type::TraitObject(t) if borrow != ParamRef::Owned => Some(&t.bounds),
+        _ => boxed.map(|t| &t.bounds),
+    };
+    if let Some(kind) =
+        bounds.and_then(|b| function_callback(b, borrow, boxed.is_some(), module, index))
+    {
+        return Some((kind, borrow));
     }
     if let syn::Type::Reference(r) = ty
         && r.mutability.is_some()
@@ -8697,13 +9079,18 @@ fn is_receiver_self(ty: &syn::Type, struct_name: Option<&str>) -> bool {
         }
 }
 
+struct ValueGeneric<'a> {
+    parameter: &'a syn::Ident,
+    labels: Vec<&'static str>,
+}
+
 /// Direct value parameters are independently inferred from their arguments.
-fn value_generics(sig: &syn::Signature) -> Option<Vec<&syn::Ident>> {
-    let count = sig.generics.params.len();
-    if count == 0
-        || 4_usize.checked_pow(u32::try_from(count).ok()?)? > MAX_MONO_FAMILY
-        || sig.generics.where_clause.is_some()
-    {
+fn value_generics<'a>(
+    sig: &'a syn::Signature,
+    module: &[String],
+    index: &CrateIndex,
+) -> Option<Vec<ValueGeneric<'a>>> {
+    if sig.generics.params.is_empty() {
         return None;
     }
     let mut arguments = Vec::new();
@@ -8721,17 +9108,103 @@ fn value_generics(sig: &syn::Signature) -> Option<Vec<&syn::Ident>> {
     {
         return None;
     }
-    sig.generics
-        .params
-        .iter()
-        .map(|param| {
-            let syn::GenericParam::Type(generic) = param else {
+    let mut families = Vec::new();
+    let mut total = 1usize;
+    let mut constraints = HashMap::new();
+    if let Some(clause) = &sig.generics.where_clause {
+        for predicate in &clause.predicates {
+            let syn::WherePredicate::Type(predicate) = predicate else {
                 return None;
             };
-            (generic.bounds.is_empty() && arguments.contains(&&generic.ident))
-                .then_some(&generic.ident)
-        })
-        .collect()
+            let syn::Type::Path(p) = &predicate.bounded_ty else {
+                return None;
+            };
+            if predicate.lifetimes.is_some() {
+                return None;
+            }
+            constraints
+                .entry(p.path.get_ident()?)
+                .or_insert_with(Vec::new)
+                .extend(&predicate.bounds);
+        }
+    }
+    for param in &sig.generics.params {
+        let syn::GenericParam::Type(generic) = param else {
+            return None;
+        };
+        if !arguments.contains(&&generic.ident) {
+            return None;
+        }
+        let mut labels = vec!["int", "float", "bool", "string"];
+        for bound in generic
+            .bounds
+            .iter()
+            .chain(constraints.remove(&generic.ident).unwrap_or_default())
+        {
+            if matches!(bound, syn::TypeParamBound::Lifetime(l) if l.ident == "static") {
+                continue;
+            }
+            let syn::TypeParamBound::Trait(bound) = bound else {
+                return None;
+            };
+            if bound.lifetimes.is_some()
+                || !matches!(bound.modifier, syn::TraitBoundModifier::None)
+                || bound.path.segments.iter().any(|s| !s.arguments.is_none())
+            {
+                return None;
+            }
+            let path = standard_trait_name(&bound.path, module, index).or_else(|| {
+                let short = bound.path.get_ident()?.to_string();
+                if index
+                    .declared_traits
+                    .contains(&(module.to_vec(), short.clone()))
+                    || index.glob_imports.contains_key(module)
+                {
+                    return None;
+                }
+                // Only traits actually supplied by Rust's prelude.
+                if !matches!(
+                    short.as_str(),
+                    "Clone"
+                        | "Copy"
+                        | "Default"
+                        | "Eq"
+                        | "Ord"
+                        | "PartialEq"
+                        | "PartialOrd"
+                        | "Send"
+                        | "Sync"
+                        | "Sized"
+                        | "Unpin"
+                        | "ToString"
+                        | "ToOwned"
+                ) {
+                    return None;
+                }
+                prelude_trait_path(&short).map(str::to_owned)
+            })?;
+            let (_, tail) = path
+                .split_once("::")
+                .filter(|(root, _)| matches!(*root, "std" | "core" | "alloc"))?;
+            match tail {
+                "marker::Copy" => labels.retain(|t| *t != "string"),
+                "cmp::Ord" | "cmp::Eq" | "hash::Hash" => labels.retain(|t| *t != "float"),
+                "clone::Clone" | "default::Default" | "cmp::PartialEq" | "cmp::PartialOrd"
+                | "marker::Send" | "marker::Sync" | "marker::Sized" | "marker::Unpin"
+                | "fmt::Debug" | "fmt::Display" | "string::ToString" | "borrow::ToOwned" => {}
+                _ => return None,
+            }
+        }
+        total = total.checked_mul(labels.len())?;
+        if total > MAX_MONO_FAMILY {
+            return None;
+        }
+        families.push(ValueGeneric {
+            parameter: &generic.ident,
+            labels,
+        });
+    }
+    constraints.is_empty().then_some(families)
 }
 
 fn push_value_specializations(
@@ -8739,8 +9212,10 @@ fn push_value_specializations(
     additional: &mut Vec<Func>,
     func: Func,
     sig: &syn::Signature,
+    module: &[String],
+    index: &CrateIndex,
 ) {
-    let Some(generics) = value_generics(sig) else {
+    let Some(generics) = value_generics(sig, module, index) else {
         out.push(func);
         return;
     };
@@ -8759,7 +9234,8 @@ fn push_value_specializations(
         ("string", ParamKind::Str, RetKind::Str),
     ];
     let mut variants = vec![func];
-    for generic in generics {
+    for family in generics {
+        let generic = family.parameter;
         let positions: Vec<_> = sig.inputs.iter().enumerate().filter_map(|(i, arg)| {
             matches!(arg, syn::FnArg::Typed(arg) if matches!(arg.ty.as_ref(), syn::Type::Path(p) if p.path.is_ident(generic))).then_some(i)
         }).collect();
@@ -8768,6 +9244,9 @@ fn push_value_specializations(
         let mut next = Vec::with_capacity(variants.len() * kinds.len());
         for base in variants {
             for (label, kind, ret) in &kinds {
+                if !family.labels.contains(label) {
+                    continue;
+                }
                 let mut variant = base.clone();
                 variant.name.push_str(&format!("_with_{label}"));
                 for &position in &positions {
@@ -8798,13 +9277,13 @@ fn generic_concretizations(
     known_types: Option<&HashMap<String, String>>,
     index: &CrateIndex,
 ) -> Option<HashMap<String, ParamKind>> {
-    if let Some(names) = value_generics(sig) {
+    if let Some(names) = value_generics(sig, module, index) {
         // Classify one representative signature through the ordinary checks.
         // push_value_specializations instantiates the rest after classification.
         return Some(
             names
                 .into_iter()
-                .map(|name| (name.to_string(), ParamKind::Str))
+                .map(|family| (family.parameter.to_string(), ParamKind::Str))
                 .collect(),
         );
     }
@@ -8843,9 +9322,10 @@ fn generic_concretizations(
         });
         let local_impl = local_trait_input(&bounds, module, index);
         let kind = writer
+            .or_else(|| function_callback(&bounds, ParamRef::Owned, false, module, index))
             .or(local_impl)
             .or_else(|| concretize_trait_bounds(&bounds, known_types, index))?;
-        if matches!(kind, ParamKind::Callback(_))
+        if (matches!(kind, ParamKind::Callback(_)) || is_function_callback(&kind))
             && type_in_output(&type_param.ident.to_string(), output)
         {
             return None;
@@ -10764,6 +11244,41 @@ mod tests {
         assert!(lib.contains("let mut a0: [u8; 4]"));
         assert!(lib.contains("_ntsc_assign_bytes(a0_handle"));
         assert!(lib.contains("_ntsc_bytes_to_handle(&result)"));
+    }
+
+    #[test]
+    fn callback_discovery_distinguishes_scoped_and_retained_functions() {
+        let dir = TempDir::new("callback_signature");
+        fs::create_dir_all(dir.0.join("src")).unwrap();
+        fs::write(
+            dir.0.join("Cargo.toml"),
+            "[package]\nname='library'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.0.join("src/lib.rs"),
+            r#"
+            pub fn immediate(f: &mut dyn FnMut(f32, bool) -> String) -> String { f(0.5, true) }
+            pub async fn deferred(f: impl FnOnce(i64) -> i64) -> i64 { f(42) }
+            pub fn stored<F: Fn() + 'static>(_: F) {}
+            pub fn unsupported(f: &dyn Fn(&std::path::Path)) { f(std::path::Path::new(".")) }
+        "#,
+        )
+        .unwrap();
+        let api = discover_public_api(&dir.0);
+        for (name, signature) in [
+            ("immediate", "fn(float,bool)->string"),
+            ("deferred", "static fn(int)->int"),
+            ("stored", "static fn()->void"),
+        ] {
+            let f = api.functions.iter().find(|f| f.name == name).unwrap();
+            assert_eq!(param_type_name(&f.params[0]), signature);
+        }
+        assert!(
+            api.unsupported
+                .iter()
+                .any(|item| item.name == "unsupported")
+        );
     }
 
     #[test]
