@@ -75,6 +75,18 @@ name = "fixture"
 entry = "lib.nt"
 output = "fixture"
 compiler = ">=0.1.0"
+
+[scripts]
+postinstall = ["sh", ".ntsc/fixture/postinstall.sh", "literal argument"]
+EOF
+cat > "$REG/fixture/postinstall.sh" <<'EOF'
+set -eu
+test "$1" = "literal argument"
+test "$PWD" = "$NTSC_PROJECT_DIR"
+test -f "$NTSC_PACKAGE_DIR/lib.nt"
+test "$NTSC_PACKAGE_NAME" = fixture
+printf '%s\n' fixture >> .ntsc/hook-order
+test "${TEST_FAIL_HOOK:-}" != 1
 EOF
 cat > "$REG/fixture/lib.nt" <<'EOF'
 fun greeting() -> string {
@@ -93,6 +105,14 @@ compiler = ">=0.1.0"
 
 [dependencies]
 fixture = "^1.0.0"
+
+[scripts]
+postinstall = ["sh", ".ntsc/outer/postinstall.sh"]
+EOF
+cat > "$REG/outer/postinstall.sh" <<'EOF'
+set -eu
+test "$(cat .ntsc/hook-order)" = fixture
+printf '%s\n' outer >> .ntsc/hook-order
 EOF
 cat > "$REG/outer/lib.nt" <<'EOF'
 use "fixture" as fixture
@@ -186,6 +206,12 @@ grep -q 'installed 2 packages' <<<"$INSTALL_OUTPUT" || fail "install output has 
 [[ ! -d .ntsc/outer/.git ]] || fail "the checkout's .git directory was vendored"
 grep -q '^fixture = "1.0.0"$' neutron.lock || fail "fixture missing from the lockfile"
 grep -q '^outer = "1.0.0"$' neutron.lock || fail "outer missing from the lockfile"
+
+echo "== post-install approvals"
+grep -q 'Skipped 2 package post-install script(s)' <<<"$INSTALL_OUTPUT" ||
+    fail "non-interactive install did not report skipped scripts"
+[[ ! -e .ntsc/hook-order ]] || fail "a hook ran without a terminal"
+python3 "$ROOT/scripts/test-pkg-scripts.py" "$NTSC"
 
 echo "== build"
 OUTPUT="$("$NTSC" build --release 2>&1)" || {

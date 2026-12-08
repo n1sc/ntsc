@@ -1,6 +1,7 @@
 mod build_log;
 mod docgen;
 mod docs;
+mod pkg_scripts;
 mod ui;
 
 mod docs_data {
@@ -148,8 +149,12 @@ pub(crate) const COMMANDS: &[CommandDoc] = &[
         details: &[
             "Forwards arguments to ntsc-pkg.",
             "Commands: install, remove, update, list, search, help.",
+            "Install and update prompt before running package post-install scripts.",
         ],
-        options: &[],
+        options: &[(
+            "--ignore-scripts",
+            "Skip package scripts during install or update",
+        )],
     },
     CommandDoc {
         name: "cargo",
@@ -1395,15 +1400,29 @@ fn cmd_pkg(args: &[String]) -> Result<(), CliError> {
         )));
     }
 
+    let installs = args
+        .first()
+        .is_some_and(|arg| matches!(arg.as_str(), "install" | "update"));
+    let ignore_scripts = installs && args.iter().any(|arg| arg == "--ignore-scripts");
+    let forwarded = args
+        .iter()
+        .filter(|arg| !ignore_scripts || arg.as_str() != "--ignore-scripts");
+    let help = args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"));
+    let project = env::current_dir()?;
     let status = std::process::Command::new(&pkg)
-        .args(args)
+        .args(forwarded)
+        .current_dir(&project)
         .env("NTSC_COMPILER_VERSION", NTSC_VERSION)
         .status()?;
-    if status.success() {
-        Ok(())
-    } else {
+    if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
     }
+    if installs && !ignore_scripts && !help {
+        pkg_scripts::run(&project)?;
+    }
+    Ok(())
 }
 
 /// Snapshot the modification times of every file in the module closure

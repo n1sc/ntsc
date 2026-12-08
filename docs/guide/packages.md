@@ -173,6 +173,32 @@ Transitive dependencies are resolved too: if `slug` depends on `text`, both
 are vendored, and `ntsc pkg list` shows both. Removing a package also removes
 anything that only it required.
 
+## Post-install scripts
+
+A package can declare one command to run after `ntsc pkg install` or `ntsc pkg update`.
+For example, this builds a package's native library after all dependencies have been vendored.
+
+```toml
+[scripts]
+postinstall = ["make", "-f", ".ntsc/example/Makefile", "native"]
+```
+
+Write the executable and its arguments as separate strings. `ntsc` passes them
+directly to the operating system. The command runs from the app directory with
+`NTSC_PROJECT_DIR`, `NTSC_PACKAGE_DIR`, `NTSC_PACKAGE_NAME`, and
+`NTSC_PACKAGE_VERSION` set. Put reusable build output in a hidden directory such
+as `.ntsc/.native/example` so vendoring a new dependency does not remove it.
+
+The CLI shows each package's version, source, working directory, and command,
+then asks whether to run it once. Press Enter to decline. Scripts are skipped
+when standard input or standard error is redirected. Use
+`ntsc pkg install --ignore-scripts` or `ntsc pkg update --ignore-scripts`
+to skip all scripts explicitly. Approval applies to that invocation only.
+
+Run scripts only from packages you trust. Approved commands have your account's
+filesystem and environment access. Dependencies and the lockfile remain
+installed if a script fails. Fix the issue and rerun `ntsc pkg install` to retry.
+
 ## Publishing a package
 
 The registry lives in [n1sc/registry][registry]. Adding a package is a pull

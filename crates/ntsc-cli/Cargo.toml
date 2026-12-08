@@ -20,6 +20,7 @@ ntsc-diag = { path = "../ntsc-diag" }
 ntsc-cargo = { path = "../ntsc-cargo" }
 ntsc-lsp = { path = "../ntsc-lsp" }
 ratatui = "0.29"
+toml = "0.8"
 pulldown-cmark = { version = "0.13", default-features = false }
 inkwell = { git = "https://github.com/TheDan64/inkwell", rev = "3cf0506a4167f149b8fb56fb9714571f927a2306", default-features = false, features = ["target-x86", "target-aarch64"] }
 
