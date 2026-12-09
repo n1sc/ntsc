@@ -23,7 +23,7 @@ pub(crate) fn emit_assign<'ctx>(
     // bridge results, retain shares, release what the slot held. This runs
     // before the store below so `x = x` retains first and cannot free
     // through itself.
-    super::adopt_object_assignment(fn_ctx, name.lexeme(), value)?;
+    super::adopt_object_assignment(fn_ctx, name.lexeme(), value, &val)?;
 
     match fn_ctx
         .lookup_var(name.lexeme())

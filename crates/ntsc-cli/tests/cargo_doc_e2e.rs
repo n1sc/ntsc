@@ -60,6 +60,11 @@ fn run_doc(
     marker: &Path,
     args: &[&str],
 ) -> Output {
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(fake_bin.to_owned()).chain(std::env::split_paths(&inherited_path)),
+    )
+    .unwrap();
     Command::new(env!("CARGO_BIN_EXE_ntsc"))
         .args(["cargo", "doc"])
         .args(args)
@@ -67,7 +72,7 @@ fn run_doc(
         .env("NTSC_CARGO_HOME", cache_home)
         .env("CARGO_HOME", cargo_home)
         .env("HOME", root.join("home"))
-        .env("PATH", fake_bin)
+        .env("PATH", path)
         .env("NTSC_TEST_OPENER_MARKER", marker)
         .env("NO_COLOR", "1")
         .output()
@@ -77,7 +82,8 @@ fn run_doc(
 fn assert_success(output: &Output) -> String {
     assert!(
         output.status.success(),
-        "{}",
+        "{}: {}",
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).into_owned()
@@ -186,7 +192,7 @@ fn cargo_doc_no_open_uses_manifest_for_aliases_counts_and_html() {
     assert!(stdout.contains("use @foo_bar"), "{stdout}");
     assert!(
         stdout.contains(
-            "API: 2 callable functions (1 synchronous, 1 async), 2 not exposed, 1 callbacks"
+            "API: 2 generated calls (1 synchronous, 1 async), 2 without a generated call, 1 callbacks"
         ),
         "{stdout}"
     );
@@ -202,7 +208,8 @@ fn cargo_doc_no_open_uses_manifest_for_aliases_counts_and_html() {
     assert!(normalized.contains("type=\"search\""), "{html}");
     assert!(normalized.contains("<nav>"), "{html}");
     assert!(normalized.contains("href=\"#functions-0\""), "{html}");
-    assert!(normalized.contains("href=\"#functions-1\""), "{html}");
+    assert!(normalized.contains("href=\"#not-exposed\""), "{html}");
+    assert!(html.contains("Use a scoped expression"), "{html}");
     assert!(
         normalized.contains("await@foo_bar.legacy_async()"),
         "{html}"
@@ -231,6 +238,43 @@ fn cargo_doc_no_open_uses_manifest_for_aliases_counts_and_html() {
     let html = std::fs::read_to_string(html_path).unwrap();
     assert!(html.contains("legacy_async"), "{html}");
     assert!(!html.contains("different_cached_api"), "{html}");
+}
+
+#[test]
+fn cargo_doc_previews_only_the_locked_source() {
+    let fixture = Fixture::new("preview");
+    let cache_home = fixture.0.join("ntsc-cargo");
+    let cargo_home = fixture.0.join("cargo-home");
+    let (fake_bin, marker) = fake_opener(&fixture.0);
+    write_project(&fixture.0);
+    for (version, name) in [("1.0.0", "wanted"), ("1.9.9", "wrong_version")] {
+        let package = cargo_home.join(format!(
+            "registry/src/index.crates.io-0000/foo-bar-{version}"
+        ));
+        write_file(
+            &package,
+            "Cargo.toml",
+            &format!("[package]\nname = \"foo-bar\"\nversion = \"{version}\"\n"),
+        );
+        write_file(
+            &package,
+            "src/lib.rs",
+            &format!("pub fn {name}(value: u8) -> u8 {{ value }}"),
+        );
+    }
+    let output = run_doc(
+        &fixture.0,
+        &cache_home,
+        &cargo_home,
+        &fake_bin,
+        &marker,
+        &["foo-bar", "--no-open"],
+    );
+    let stdout = assert_success(&output);
+    assert!(stdout.contains("@foo_bar.wanted(value: int)"), "{stdout}");
+    assert!(!stdout.contains("wrong_version"), "{stdout}");
+    assert!(stdout.contains("ntsc build"), "{stdout}");
+    assert!(!fixture.0.join(".ntsc/foo-bar/foo-bar.export.html").exists());
 }
 
 #[cfg(target_os = "linux")]

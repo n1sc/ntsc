@@ -123,6 +123,195 @@ version = "1"
 The `[rust-deps]` key must match the crate's `package.name` exactly — a
 mismatch is an error, not a lookup miss.
 
+### Generics, replacements and callbacks
+
+Use the Rust function name when its type parameters come directly from scalar
+arguments. For a Rust function `second<T>(a: T, b: T) -> T`, the Neutron call
+`@api.second(4, 9)` returns the integer `9`. The generator specializes integers, floats, booleans and strings. It also
+filters candidates by standard bounds in the signature or a `where` clause.
+For example, `T: Copy + Ord` accepts Neutron integers and booleans. Repeated
+uses of a parameter must agree. The generator emits up to 24 combinations per
+family. For larger families, choose the Rust arguments at the call site.
+The generated crate reference lists the explicit specializations.
+
+Regex replacement accepts text and raw bytes through their respective methods.
+
+```nt
+use @regex
+fun main() {
+    var re = @regex.Regex.new("[0-9]+")
+    say(re.replace_all("a12b34", "X"))
+}
+```
+
+This prints `aXbX`. A synchronous Rust function can also invoke a Neutron
+lambda. For example, these two Rust functions take different callbacks.
+
+```rust
+pub fn apply(n: i64, f: &mut dyn FnMut(i64) -> i64) -> i64 { f(f(n)) }
+pub fn label(f: impl FnOnce(&str, bool) -> String) -> String { f("count", true) }
+```
+
+```nt
+var int visits = 0
+@api.apply(5, fun(int n) -> int { visits = visits + 1; return n + visits })
+say(@api.label(fun(string name, bool enabled) -> string {
+    if (enabled) { return name + " enabled" }
+    return name
+}))
+```
+
+Match the argument order and return type shown in the generated reference.
+Integer arguments use Neutron `int`, with range checks in both directions.
+Rust `f32` and `f64` use `float`. Rust `String` and `&str` inputs use
+`string`, and text results return an owned Rust `String`. Zero-argument
+callbacks use `fun()`. Omit the return annotation for Rust unit. A lambda
+can update enclosing numbers and booleans and read enclosing text during
+the call.
+
+An async API, an owned boxed callback, or a callback with a `Send`, `Sync`
+or `'static` bound can take a named function or an inline lambda. At
+registration, Neutron copies captured integers, floats, booleans and text into
+an environment owned by the Rust closure. The original locals can go out of
+scope. Later changes to them are independent of the callback. For example,
+this callback still adds five when Rust invokes it on a worker thread.
+
+```nt
+fun remember() {
+    var int extra = 5
+    @api.save(fun(int a, int b) -> int { return a + b + extra })
+}
+```
+
+Each invocation sees a snapshot of the callback's current captures. Its changed
+scalar values persist for subsequent calls. When calls overlap, the last
+completion that changed a given scalar supplies its next value. Rust releases
+the environment when it drops the closure.
+
+### Calling a macro or choosing generic arguments
+
+A typed binding or a function's return annotation supplies the Neutron
+result type for a direct Rust macro or generic call. A standalone call
+discards its result in Rust.
+
+```nt
+var string title = @api.label!("size {}", 513)
+fun width() -> int { return @api.size::<{ 1 << 9 }>() }
+```
+
+In another expression, specify the result inline, for example
+`say(@api.label!("size {}", 513) as string)`. Macro calls accept
+parentheses, brackets and braces, including semicolon-separated arguments
+such as `@api.repeat!["xy"; 2]`. Literal arguments stay Rust literals.
+Each other argument is evaluated once and passed into Rust.
+
+For a macro with a custom token grammar, put the exact Rust tokens in a
+`tokens:` string and pass any Neutron inputs after it. For example,
+`var int n = @api.keyed!(tokens: r"[total => arg0], @twice", count())`
+passes the value of one call to `count()`. Rust sees the brackets, identifier,
+arrow and `@twice` literally. Inputs are named `arg0`, `arg1` and so on in
+order. Cargo compiles the selected specializations alongside the adaptor.
+
+### Rust expressions and borrows
+
+`@crate!(result_type, rust_source, inputs...)` compiles one Rust expression
+in the program. Inside it, `dep` names the imported crate and `arg0`,
+`arg1` and so on name the inputs. Hash-delimited strings can span lines and
+contain Rust quotes. This example uses a real borrowed regex match.
+
+```nt
+use @regex
+fun main() {
+    var re = @regex.Regex.new("[0-9]+")
+    var string digits = @regex!(string, r#"{
+        let matched = arg0.find(&arg1).unwrap();
+        matched.as_str().to_owned()
+    }"#, re, "id=731")
+    say(digits)
+}
+```
+
+| Neutron boundary | Rust value |
+| --- | --- |
+| `int`, `float`, `bool` | `i64`, `f64`, `bool` |
+| `string` | Owned UTF-8 `String` |
+| `bytes` result or `array[int]` input | `Vec<u8>`, with every input checked against 0–255 |
+| `void` | `()` |
+| Tracked Rust object input | `&T` for the duration of the expression |
+| `take: object` input | Transfers a uniquely owned plain `T` into Rust and consumes the Neutron slot |
+
+A borrowed child object can also be used directly when its lifetime is tied
+to borrowed object arguments. When several objects could supply the result,
+the child keeps all their borrows until it is dropped. For example, given
+`Document::edit(&mut self) -> &mut Page`, the `page` handle keeps the
+document alive and its mutable borrow active until the block exits.
+
+```nt
+var doc = @api.Document_new()
+{
+    var page = doc.edit()
+    page.set(9)
+}
+say(doc.page().number())
+```
+
+An immutable child handle permits shared reads. Moving the value out of a
+child handle fails. These bridges also handle `Option` and `Result` around
+the child reference. Projected child types must be `Send + Sync + 'static`.
+
+A `session` keeps Rust locals and their borrows alive between Neutron
+calls. The body starts on the first `resume(int)`. A yield returns a value to
+Neutron and receives the next resume argument. The final expression supplies
+the last value, after which `done()` is true. Dropping a suspended session
+drops its Rust locals. Use the session from one owner and use `take:` to bring
+an existing Rust object into its frame. The frame must be `Send`.
+
+```nt
+use @data_encoding
+fun main() {
+    var encoder = @data_encoding!(session, r#"{
+        let mut text = String::new();
+        let encoding = dep::HEXLOWER;
+        let mut encoder = encoding.new_encoder(&mut text);
+        encoder.append(&[0x41]);
+        let next = session.yield_value(1).await;
+        encoder.append(&[u8::try_from(next).unwrap()]);
+        encoder.finalize();
+        text.parse::<i64>().unwrap()
+    }"#)
+    encoder.resume(0)
+    say("" + encoder.resume(66))
+}
+```
+
+This prints `4142`. For unsafe APIs, put the call inside a Neutron
+`unsafe { ... }` block after checking the upstream safety contract.
+A direct call such as `@api.read_checked_by_caller(n) as int` then invokes
+the selected Rust function. In a scoped expression, write Rust's own
+`unsafe { ... }` around the operation as well. Rust type-checks the
+expression and enforces its lifetimes during the build.
+
+### Items generated by Rust
+
+For crates that include a generated Rust file with
+`include!(concat!(env!("OUT_DIR"), "/api.rs"))`, the build reads Cargo's
+output directory, enabled features and build-script cfgs. Cargo tracks when
+the generator needs to run again.
+
+To discover public items emitted by derives, attribute macros or function-like
+macros, select a nightly Rust toolchain for the project and enable compiler
+discovery in `neutron.toml`.
+
+```toml
+[experimental]
+rust_modules = true
+rust_compiler_discovery = true
+```
+
+This runs Rust expansion before Neutron classifies the resulting items, which
+adds work to a build. Run `ntsc build` and then `ntsc cargo doc <crate>` to see
+which expanded signatures have bindings for the selected configuration.
+
 ## What crosses the boundary
 
 The bridge marshals a fixed vocabulary. Anything outside it is skipped with a
@@ -136,21 +325,47 @@ representations for option types.
 | `i64`, `isize`, `u32`, … | `int` | |
 | `f64`, `f32` | `float` | A `float` reaching an `int` slot is converted (saturating, NaN → 0). |
 | `bool` | `bool` | |
+| `char` | `int` | A Unicode scalar value. Invalid code points raise a catchable exception before the Rust call. |
 | `String`, `&str` | `string` | |
 | `Cow<str>` | `string` | The generated bridge reconstructs owned `Cow` storage. |
 | `Vec<u8>`, `&[u8]` | `string` (bytes) | |
 | `[u8; N]`, `&[u8; N]`, `&mut [u8; N]` parameters | `string` (bytes) | Literal lengths are checked before calling Rust. Successful mutable calls copy bytes back. |
 | `Cow<[u8]>` | `string` (bytes) | The generated bridge reconstructs owned `Cow` storage. |
 | `Vec<T>`, `&[T]` for scalar `T` | `array[T]` | |
+| A tuple of identical integer, float, or boolean types returned by Rust | `array[T]` | Fields keep their original order, including version triples such as `(u8, u8, u8)`. |
 | `Option<T>` for scalar `T` | `option[T]` | A cell handle, not the scalar itself. |
 | Supported `Option<String>` / `Option<Struct>` | nullable string / object handle | `None` is `0`; see the traps. |
-| `Result<T, E>` | the success value | `Err` raises a catchable exception. |
+| `Result<T, E>` | the success value | Includes integer, boolean, and floating-point payloads in direct and awaited calls. An integer outside the Neutron `int` range or a Rust `Err` raises a catchable exception. |
 | `Option<Vec<T>>` | `array[T]` | `None` is the null handle. |
 | A supported owned struct | `object[T]` | Moves into the object registry; borrowed returns and field getters may require `Clone`. |
 | `&T` / `&mut T` | borrowed | A `&mut` parameter is a mutable borrow for the call. |
 | `self`, `&self`, `&mut self` | receiver | `Type_method(handle, …)`, also callable as `handle.method(…)`. |
-| Synchronous `&Self` / `&mut Self` receiver returns | `object[T]` | Retains the receiver handle after a pointer-identity check; no borrowed pointer escapes. |
+| Synchronous `&Self` / `&mut Self` receiver returns | `object[T]` | Returning the receiver retains its handle. A nested object can use a projected handle that keeps its owner alive. |
+| `&mut impl fmt::Write`, `&mut dyn fmt::Write` | `string` | Rust appends to the supplied text. An `io::Write` sink uses raw bytes. Named writer parameters such as `W: fmt::Write` also work with `&mut W`. |
+| `impl fmt::Display` return | `string` | Rust formats the result during the call. A single-lifetime view with a recognized unconditional `Display` implementation in the same module can also return text. |
 | A unit enum variant | a value | `Enum::Variant` is a value, not a call. |
+
+A function such as `fn second<T>(a: T, b: T) -> T` gets four calls,
+`second_with_int`, `second_with_float`, `second_with_bool`, and
+`second_with_string`. The suffix selects the Rust type for every occurrence of
+`T`. This also works on methods of concrete types. This family covers a single
+unconstrained type passed directly by value with simple argument and return types.
+
+Supported public constants get zero-argument accessors. For example, with
+`data-encoding` in `[rust-deps]`, you can use its standard Base64 encoding directly.
+
+```neutron
+use @data_encoding
+
+fun main() {
+    var encoding = @data_encoding.BASE64()
+    say(@data_encoding.Encoding_encode_display(encoding, "Hi"))  // SGk=
+}
+```
+
+For a concrete type with an explicit `Display` implementation, `Type_fmt(value)`
+returns the formatted text. Other supported modes have their own names such as
+`Type_fmt_debug(value)` and `Type_fmt_lower_hex(value)`.
 
 Public struct fields get accessors for free — `Dashboard_new(…)` plus
 `Dashboard_set_latency(…)` and `Dashboard_latency(…)` appear with no code on
@@ -229,10 +444,14 @@ ntsc cargo coverage mathish         # manifest coverage counts
 
 `ntsc cargo doc` prints a terminal summary, writes a searchable HTML page, and
 opens it in the system browser. Use `--no-open` in SSH/CI environments. The
-page shows exact Neutron calls, return types, Rust doc comments, callbacks, and
-unsupported public signatures. It reads the generated export manifest as the
-source of truth; run `ntsc build` to refresh it after changing the dependency
-or generator.
+page starts with an import and, when possible, a Neutron usage example.
+Choose a type in the sidebar to find its methods. If a constructor or another
+function returns that type, the section links to it.
+Each entry shows the call, its arguments and its return value. Expand
+**Call asynchronously** for the generated `await` form or **Full Rust
+documentation** for longer upstream notes and examples. Search also includes
+unavailable signatures and the reason each one was skipped. Run `ntsc build`
+to refresh the export manifest after changing the dependency or generator.
 
 To audit already-cached crate sources without fetching dependencies or building
 their adaptors, use the repository's read-only coverage example:
