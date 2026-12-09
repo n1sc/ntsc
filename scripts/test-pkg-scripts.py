@@ -16,7 +16,11 @@ ORDER_FILE = Path(".ntsc/hook-order")
 
 def run_pkg(options=(), replies=(), *, action="install", piped=False, fail_hook=False):
     master, slave = pty.openpty()
-    env = {**os.environ, "TEST_FAIL_HOOK": "1" if fail_hook else "0"}
+    env = {
+        **os.environ,
+        "NO_COLOR": "1",
+        "TEST_FAIL_HOOK": "1" if fail_hook else "0",
+    }
     process = subprocess.Popen(
         [sys.argv[1], "pkg", action, *options],
         stdin=subprocess.PIPE if piped else slave,
