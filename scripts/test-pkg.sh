@@ -82,7 +82,7 @@ EOF
 cat > "$REG/fixture/postinstall.sh" <<'EOF'
 set -eu
 test "$1" = "literal argument"
-test "$PWD" = "$NTSC_PROJECT_DIR"
+test "$(pwd -P)" = "$NTSC_PROJECT_DIR"
 test -f "$NTSC_PACKAGE_DIR/lib.nt"
 test "$NTSC_PACKAGE_NAME" = fixture
 printf '%s\n' fixture >> .ntsc/hook-order
