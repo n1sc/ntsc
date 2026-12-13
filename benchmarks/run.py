@@ -185,69 +185,82 @@ def render_table(report, output):
                for workload in workloads]
     if any(not math.isfinite(value) or value <= 0 for row in medians for value in row):
         raise ValueError("table timings must be finite and positive")
-    height = 172 + 30 * len(workloads)
+    height = 256 + 44 * len(workloads)
     svg = ElementTree.Element("svg", {
-        "xmlns": "http://www.w3.org/2000/svg", "width": "760", "height": str(height),
-        "viewBox": f"0 0 760 {height}", "role": "img", "aria-labelledby": "title description",
+        "xmlns": "http://www.w3.org/2000/svg", "width": "960", "height": str(height),
+        "viewBox": f"0 0 960 {height}", "role": "img", "aria-labelledby": "title description",
     })
     smoke = "smoke" in report["profile"]
     title = "Benchmark smoke test" if smoke else "Native kernel benchmarks"
     ElementTree.SubElement(svg, "title", id="title").text = title
     ElementTree.SubElement(svg, "desc", id="description").text = (
-        "Median wall time in milliseconds; lower is better. "
-        "Green cells mark the fastest result. Bars show geometric-mean slowdown "
-        "relative to the fastest toolchain in each workload; all workloads are included."
+        "Lower median times are faster. Bold green cells identify each row's fastest result. "
+        "The last row shows the geometric mean of time divided by the fastest time for each kernel."
     )
     ElementTree.SubElement(svg, "style").text = (
-        "text{font-family:system-ui,-apple-system,Segoe UI,sans-serif;fill:#334155;font-size:13px}"
-        ".heading{font-size:19px;font-weight:700;fill:#0f172a}"
-        ".muted{font-size:11px;fill:#64748b}.header{font-weight:600}"
-        ".best{fill:#047857;font-weight:700}.number{font-variant-numeric:tabular-nums}"
+        "text{font:16px system-ui,-apple-system,Segoe UI,sans-serif;fill:#29304c}"
+        ".heading{font-size:26px;font-weight:700;fill:white}"
+        ".subtitle{font-size:15px;fill:#dcd9fa}"
+        ".muted{font-size:14px;fill:#565f78}.header{font-weight:700}"
+        ".number{font-family:ui-monospace,Consolas,monospace;font-variant-numeric:tabular-nums}"
+        ".neutron{fill:#593bb1;font-weight:700}.best{fill:#056047;font-weight:700}"
     )
-    ElementTree.SubElement(svg, "rect", width="760", height=str(height), rx="12", fill="#ffffff")
+
+    def rect(x, y, width, height, color, radius=0):
+        ElementTree.SubElement(svg, "rect", x=str(x), y=str(y), width=str(width),
+                               height=str(height), fill=color, rx=str(radius))
 
     def text(x, y, value, style="", anchor="start"):
         ElementTree.SubElement(svg, "text", {
             "x": str(x), "y": str(y), "class": style, "text-anchor": anchor,
         }).text = str(value)
 
-    text(24, 29, title, "heading")
-    text(24, 49, "Small correctness inputs · not publishable timings" if smoke
-         else "Median milliseconds · lower is better · green = fastest", "muted")
+    rect(0, 0, 960, height, "#e1e3ef", 18)
+    rect(1, 1, 958, height - 2, "#ffffff", 17)
+    rect(0, 0, 960, 92, "#262642", 18)
+    rect(0, 68, 960, 24, "#262642")
+    text(30, 39, title, "heading")
+    text(30, 69, "Small correctness inputs · not publishable timings" if smoke
+         else "Median wall time in milliseconds  ·  Lower is faster", "subtitle")
+    rect(763, 28, 167, 36, "#d9f7ed", 18)
+    text(846, 51, "Fastest in row", "best", "middle")
+
     labels = ["Neutron", "C / GCC", "C / Clang", "Go", "Rust"]
-    centers = [266 + 104 * index for index in range(len(LANGUAGES))]
-    text(24, 79, "Workload / size", "header")
+    centers = [332 + 134 * index for index in range(len(LANGUAGES))]
+    text(30, 126, "Workload / size", "header")
     for center, label in zip(centers, labels):
-        text(center, 79, label, "header", "middle")
+        text(center, 126, label, "neutron" if label == "Neutron" else "header", "middle")
     short_titles = {
         "queens": "N-Queens", "mandelbrot": "Mandelbrot", "matmul": "Matrix product",
         "radix": "Radix sort", "dijkstra": "Dijkstra", "fft": "FFT",
     }
     for index, (workload, row) in enumerate(zip(workloads, medians)):
-        y = 92 + 30 * index
-        ElementTree.SubElement(svg, "rect", x="16", y=str(y), width="728", height="30",
-                               fill="#f8fafc" if index % 2 == 0 else "#ffffff")
-        text(24, y + 20, f'{short_titles[workload["id"]]} · {workload["size"]:,}')
+        y = 144 + 44 * index
+        rect(24, y, 912, 1, "#e4e6f0")
+        text(30, y + 28, f'{short_titles[workload["id"]]} · {workload["size"]:,}')
         fastest = min(row)
-        for center, value in zip(centers, row):
-            text(center, y + 20, f"{value * 1000:,.2f}",
-                 "number best" if value == fastest else "number", "middle")
+        for column, (center, value) in enumerate(zip(centers, row)):
+            if value == fastest:
+                rect(center - 56, y + 6, 112, 32, "#d9f7ed", 8)
+                style = "number best"
+            else:
+                style = "number neutron" if column == 0 else "number"
+            text(center, y + 28, f"{value * 1000:,.2f}", style, "middle")
     slowdowns = [
         math.exp(statistics.mean(math.log(row[column] / min(row)) for row in medians))
         for column in range(len(LANGUAGES))
     ]
-    y = 108 + 30 * len(workloads)
-    text(24, y, "Overall slowdown", "header")
-    text(24, y + 17, "Fastest per workload = 1×", "muted")
+    y = 148 + 44 * len(workloads)
+    rect(15, y, 930, 66, "#f3f3fb", 10)
+    text(30, y + 28, "Geometric mean", "header")
+    text(30, y + 49, "Fastest per workload = 1×", "muted")
     for index, (center, slowdown) in enumerate(zip(centers, slowdowns)):
-        text(center, y, f"{slowdown:.2f}×", "number", "middle")
-        ElementTree.SubElement(svg, "rect", x=str(center - 42), y=str(y + 9),
-                               width=f"{84 * slowdown / max(slowdowns):.2f}", height="6", rx="3",
-                               fill="#2563eb" if index == 0 else "#94a3b8")
-    cpu = report["system"]["cpu"].replace("(R)", "").replace("(TM)", "")
-    cpu = cpu.split(" CPU", 1)[0]
-    text(24, height - 16,
-         f'{cpu} · single core · {report["samples"]} samples · {report["measured_at"][:10]}', "muted")
+        text(center, y + 28, f"{slowdown:.2f}×", "number neutron" if index == 0 else "number", "middle")
+        rect(center - 49, y + 40, f"{98 * slowdown / max(slowdowns):.2f}", 6,
+             "#7152c7" if index == 0 else "#9fa8be", 3)
+    cpu = report["system"]["cpu"].replace("(R)", "").replace("(TM)", "").split(" CPU", 1)[0]
+    text(30, height - 16, f'{cpu}  ·  Single core  ·  {report["samples"]} samples', "muted")
+    text(930, height - 16, report["measured_at"][:10], "muted", "end")
     ElementTree.indent(svg, space="  ")
     output.parent.mkdir(parents=True, exist_ok=True)
     ElementTree.ElementTree(svg).write(output, encoding="utf-8", xml_declaration=True)

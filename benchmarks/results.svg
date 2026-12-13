@@ -1,70 +1,83 @@
 <?xml version='1.0' encoding='utf-8'?>
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="352" viewBox="0 0 760 352" role="img" aria-labelledby="title description">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="520" viewBox="0 0 960 520" role="img" aria-labelledby="title description">
   <title id="title">Native kernel benchmarks</title>
-  <desc id="description">Median wall time in milliseconds; lower is better. Green cells mark the fastest result. Bars show geometric-mean slowdown relative to the fastest toolchain in each workload; all workloads are included.</desc>
-  <style>text{font-family:system-ui,-apple-system,Segoe UI,sans-serif;fill:#334155;font-size:13px}.heading{font-size:19px;font-weight:700;fill:#0f172a}.muted{font-size:11px;fill:#64748b}.header{font-weight:600}.best{fill:#047857;font-weight:700}.number{font-variant-numeric:tabular-nums}</style>
-  <rect width="760" height="352" rx="12" fill="#ffffff" />
-  <text x="24" y="29" class="heading" text-anchor="start">Native kernel benchmarks</text>
-  <text x="24" y="49" class="muted" text-anchor="start">Median milliseconds · lower is better · green = fastest</text>
-  <text x="24" y="79" class="header" text-anchor="start">Workload / size</text>
-  <text x="266" y="79" class="header" text-anchor="middle">Neutron</text>
-  <text x="370" y="79" class="header" text-anchor="middle">C / GCC</text>
-  <text x="474" y="79" class="header" text-anchor="middle">C / Clang</text>
-  <text x="578" y="79" class="header" text-anchor="middle">Go</text>
-  <text x="682" y="79" class="header" text-anchor="middle">Rust</text>
-  <rect x="16" y="92" width="728" height="30" fill="#f8fafc" />
-  <text x="24" y="112" class="" text-anchor="start">N-Queens · 15</text>
-  <text x="266" y="112" class="number" text-anchor="middle">1,515.93</text>
-  <text x="370" y="112" class="number best" text-anchor="middle">1,362.05</text>
-  <text x="474" y="112" class="number" text-anchor="middle">1,677.29</text>
-  <text x="578" y="112" class="number" text-anchor="middle">1,609.54</text>
-  <text x="682" y="112" class="number" text-anchor="middle">1,560.57</text>
-  <rect x="16" y="122" width="728" height="30" fill="#ffffff" />
-  <text x="24" y="142" class="" text-anchor="start">Mandelbrot · 1,024</text>
-  <text x="266" y="142" class="number" text-anchor="middle">223.93</text>
-  <text x="370" y="142" class="number" text-anchor="middle">226.51</text>
-  <text x="474" y="142" class="number best" text-anchor="middle">220.02</text>
-  <text x="578" y="142" class="number" text-anchor="middle">239.95</text>
-  <text x="682" y="142" class="number" text-anchor="middle">224.25</text>
-  <rect x="16" y="152" width="728" height="30" fill="#f8fafc" />
-  <text x="24" y="172" class="" text-anchor="start">Matrix product · 192</text>
-  <text x="266" y="172" class="number" text-anchor="middle">7.03</text>
-  <text x="370" y="172" class="number" text-anchor="middle">5.28</text>
-  <text x="474" y="172" class="number best" text-anchor="middle">5.08</text>
-  <text x="578" y="172" class="number" text-anchor="middle">11.06</text>
-  <text x="682" y="172" class="number" text-anchor="middle">6.90</text>
-  <rect x="16" y="182" width="728" height="30" fill="#ffffff" />
-  <text x="24" y="202" class="" text-anchor="start">Radix sort · 1,000,000</text>
-  <text x="266" y="202" class="number" text-anchor="middle">28.71</text>
-  <text x="370" y="202" class="number" text-anchor="middle">34.31</text>
-  <text x="474" y="202" class="number best" text-anchor="middle">23.98</text>
-  <text x="578" y="202" class="number" text-anchor="middle">26.91</text>
-  <text x="682" y="202" class="number" text-anchor="middle">25.63</text>
-  <rect x="16" y="212" width="728" height="30" fill="#f8fafc" />
-  <text x="24" y="232" class="" text-anchor="start">Dijkstra · 60,000</text>
-  <text x="266" y="232" class="number" text-anchor="middle">24.83</text>
-  <text x="370" y="232" class="number" text-anchor="middle">23.37</text>
-  <text x="474" y="232" class="number best" text-anchor="middle">17.29</text>
-  <text x="578" y="232" class="number" text-anchor="middle">24.60</text>
-  <text x="682" y="232" class="number" text-anchor="middle">22.66</text>
-  <rect x="16" y="242" width="728" height="30" fill="#ffffff" />
-  <text x="24" y="262" class="" text-anchor="start">FFT · 262,144</text>
-  <text x="266" y="262" class="number" text-anchor="middle">18.16</text>
-  <text x="370" y="262" class="number" text-anchor="middle">18.44</text>
-  <text x="474" y="262" class="number" text-anchor="middle">16.54</text>
-  <text x="578" y="262" class="number best" text-anchor="middle">16.50</text>
-  <text x="682" y="262" class="number" text-anchor="middle">16.65</text>
-  <text x="24" y="288" class="header" text-anchor="start">Overall slowdown</text>
-  <text x="24" y="305" class="muted" text-anchor="start">Fastest per workload = 1×</text>
-  <text x="266" y="288" class="number" text-anchor="middle">1.20×</text>
-  <rect x="224" y="297" width="78.41" height="6" rx="3" fill="#2563eb" />
-  <text x="370" y="288" class="number" text-anchor="middle">1.15×</text>
-  <rect x="328" y="297" width="75.24" height="6" rx="3" fill="#94a3b8" />
-  <text x="474" y="288" class="number" text-anchor="middle">1.04×</text>
-  <rect x="432" y="297" width="67.76" height="6" rx="3" fill="#94a3b8" />
-  <text x="578" y="288" class="number" text-anchor="middle">1.28×</text>
-  <rect x="536" y="297" width="84.00" height="6" rx="3" fill="#94a3b8" />
-  <text x="682" y="288" class="number" text-anchor="middle">1.14×</text>
-  <rect x="640" y="297" width="74.84" height="6" rx="3" fill="#94a3b8" />
-  <text x="24" y="336" class="muted" text-anchor="start">Intel Core i3-8130U · single core · 7 samples · 2026-11-19</text>
+  <desc id="description">Lower median times are faster. Bold green cells identify each row's fastest result. The last row shows the geometric mean of time divided by the fastest time for each kernel.</desc>
+  <style>text{font:16px system-ui,-apple-system,Segoe UI,sans-serif;fill:#29304c}.heading{font-size:26px;font-weight:700;fill:white}.subtitle{font-size:15px;fill:#dcd9fa}.muted{font-size:14px;fill:#565f78}.header{font-weight:700}.number{font-family:ui-monospace,Consolas,monospace;font-variant-numeric:tabular-nums}.neutron{fill:#593bb1;font-weight:700}.best{fill:#056047;font-weight:700}</style>
+  <rect x="0" y="0" width="960" height="520" fill="#e1e3ef" rx="18" />
+  <rect x="1" y="1" width="958" height="518" fill="#ffffff" rx="17" />
+  <rect x="0" y="0" width="960" height="92" fill="#262642" rx="18" />
+  <rect x="0" y="68" width="960" height="24" fill="#262642" rx="0" />
+  <text x="30" y="39" class="heading" text-anchor="start">Native kernel benchmarks</text>
+  <text x="30" y="69" class="subtitle" text-anchor="start">Median wall time in milliseconds  ·  Lower is faster</text>
+  <rect x="763" y="28" width="167" height="36" fill="#d9f7ed" rx="18" />
+  <text x="846" y="51" class="best" text-anchor="middle">Fastest in row</text>
+  <text x="30" y="126" class="header" text-anchor="start">Workload / size</text>
+  <text x="332" y="126" class="neutron" text-anchor="middle">Neutron</text>
+  <text x="466" y="126" class="header" text-anchor="middle">C / GCC</text>
+  <text x="600" y="126" class="header" text-anchor="middle">C / Clang</text>
+  <text x="734" y="126" class="header" text-anchor="middle">Go</text>
+  <text x="868" y="126" class="header" text-anchor="middle">Rust</text>
+  <rect x="24" y="144" width="912" height="1" fill="#e4e6f0" rx="0" />
+  <text x="30" y="172" class="" text-anchor="start">N-Queens · 15</text>
+  <text x="332" y="172" class="number neutron" text-anchor="middle">1,717.48</text>
+  <rect x="410" y="150" width="112" height="32" fill="#d9f7ed" rx="8" />
+  <text x="466" y="172" class="number best" text-anchor="middle">1,459.44</text>
+  <text x="600" y="172" class="number" text-anchor="middle">1,731.66</text>
+  <text x="734" y="172" class="number" text-anchor="middle">1,738.64</text>
+  <text x="868" y="172" class="number" text-anchor="middle">1,694.83</text>
+  <rect x="24" y="188" width="912" height="1" fill="#e4e6f0" rx="0" />
+  <text x="30" y="216" class="" text-anchor="start">Mandelbrot · 1,024</text>
+  <text x="332" y="216" class="number neutron" text-anchor="middle">248.25</text>
+  <text x="466" y="216" class="number" text-anchor="middle">248.14</text>
+  <rect x="544" y="194" width="112" height="32" fill="#d9f7ed" rx="8" />
+  <text x="600" y="216" class="number best" text-anchor="middle">242.75</text>
+  <text x="734" y="216" class="number" text-anchor="middle">262.60</text>
+  <text x="868" y="216" class="number" text-anchor="middle">246.11</text>
+  <rect x="24" y="232" width="912" height="1" fill="#e4e6f0" rx="0" />
+  <text x="30" y="260" class="" text-anchor="start">Matrix product · 192</text>
+  <rect x="276" y="238" width="112" height="32" fill="#d9f7ed" rx="8" />
+  <text x="332" y="260" class="number best" text-anchor="middle">6.24</text>
+  <text x="466" y="260" class="number" text-anchor="middle">6.44</text>
+  <text x="600" y="260" class="number" text-anchor="middle">7.38</text>
+  <text x="734" y="260" class="number" text-anchor="middle">14.57</text>
+  <text x="868" y="260" class="number" text-anchor="middle">8.96</text>
+  <rect x="24" y="276" width="912" height="1" fill="#e4e6f0" rx="0" />
+  <text x="30" y="304" class="" text-anchor="start">Radix sort · 1,000,000</text>
+  <text x="332" y="304" class="number neutron" text-anchor="middle">37.67</text>
+  <text x="466" y="304" class="number" text-anchor="middle">44.69</text>
+  <rect x="544" y="282" width="112" height="32" fill="#d9f7ed" rx="8" />
+  <text x="600" y="304" class="number best" text-anchor="middle">33.46</text>
+  <text x="734" y="304" class="number" text-anchor="middle">40.07</text>
+  <text x="868" y="304" class="number" text-anchor="middle">36.48</text>
+  <rect x="24" y="320" width="912" height="1" fill="#e4e6f0" rx="0" />
+  <text x="30" y="348" class="" text-anchor="start">Dijkstra · 60,000</text>
+  <text x="332" y="348" class="number neutron" text-anchor="middle">34.08</text>
+  <text x="466" y="348" class="number" text-anchor="middle">40.59</text>
+  <text x="600" y="348" class="number" text-anchor="middle">33.03</text>
+  <text x="734" y="348" class="number" text-anchor="middle">45.87</text>
+  <rect x="812" y="326" width="112" height="32" fill="#d9f7ed" rx="8" />
+  <text x="868" y="348" class="number best" text-anchor="middle">31.49</text>
+  <rect x="24" y="364" width="912" height="1" fill="#e4e6f0" rx="0" />
+  <text x="30" y="392" class="" text-anchor="start">FFT · 262,144</text>
+  <text x="332" y="392" class="number neutron" text-anchor="middle">22.36</text>
+  <text x="466" y="392" class="number" text-anchor="middle">23.57</text>
+  <rect x="544" y="370" width="112" height="32" fill="#d9f7ed" rx="8" />
+  <text x="600" y="392" class="number best" text-anchor="middle">20.77</text>
+  <text x="734" y="392" class="number" text-anchor="middle">23.29</text>
+  <text x="868" y="392" class="number" text-anchor="middle">21.73</text>
+  <rect x="15" y="412" width="930" height="66" fill="#f3f3fb" rx="10" />
+  <text x="30" y="440" class="header" text-anchor="start">Geometric mean</text>
+  <text x="30" y="461" class="muted" text-anchor="start">Fastest per workload = 1×</text>
+  <text x="332" y="440" class="number neutron" text-anchor="middle">1.08×</text>
+  <rect x="283" y="452" width="78.70" height="6" fill="#7152c7" rx="3" />
+  <text x="466" y="440" class="number" text-anchor="middle">1.13×</text>
+  <rect x="417" y="452" width="82.28" height="6" fill="#9fa8be" rx="3" />
+  <text x="600" y="440" class="number" text-anchor="middle">1.07×</text>
+  <rect x="551" y="452" width="77.79" height="6" fill="#9fa8be" rx="3" />
+  <text x="734" y="440" class="number" text-anchor="middle">1.34×</text>
+  <rect x="685" y="452" width="98.00" height="6" fill="#9fa8be" rx="3" />
+  <text x="868" y="440" class="number" text-anchor="middle">1.12×</text>
+  <rect x="819" y="452" width="81.37" height="6" fill="#9fa8be" rx="3" />
+  <text x="30" y="504" class="muted" text-anchor="start">Intel Core i3-8130U  ·  Single core  ·  7 samples</text>
+  <text x="930" y="504" class="muted" text-anchor="end">2026-12-13</text>
 </svg>
