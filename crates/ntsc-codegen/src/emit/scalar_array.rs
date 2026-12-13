@@ -282,7 +282,9 @@ fn literal_length(expression: &Expr) -> Option<u64> {
             let [_, count] = arguments.as_slice() else {
                 return None;
             };
-            int_literal_value(count)
+            // Larger fills may return a null handle (runtime MAX_INITIAL_CAPACITY).
+            // Derive their actual length from the handle before proving a range.
+            int_literal_value(count).filter(|&length| length <= 1 << 20)
         }
         _ => None,
     }
@@ -941,7 +943,9 @@ pub(crate) fn emit_versioned_while<'ctx>(
 
     fn_ctx.builder.position_at_end(fast_bb);
     fn_ctx.trusted_loop = Some(trusted);
-    emit_while(fn_ctx, condition, body)?;
+    if !emit_array_copy(fn_ctx, &plan, body, merge_bb)? {
+        emit_while(fn_ctx, condition, body)?;
+    }
     fn_ctx.trusted_loop = None;
     fn_ctx.builder.build_unconditional_branch(merge_bb)?;
 
@@ -968,6 +972,90 @@ pub(crate) fn emit_versioned_while<'ctx>(
     fn_ctx.builder.build_unconditional_branch(merge_bb)?;
 
     fn_ctx.builder.position_at_end(merge_bb);
+    Ok(true)
+}
+
+/// Replace a proven unit-stride copy between distinct, nonescaping buffers.
+/// The induction analysis has already checked the final statement is i = i + 1.
+fn emit_array_copy<'ctx>(
+    fn_ctx: &mut FunctionContext<'ctx, '_>,
+    plan: &VersionedLoop<'_, 'ctx>,
+    body: &Stmt,
+    merge: inkwell::basic_block::BasicBlock<'ctx>,
+) -> Result<bool, crate::CodegenError> {
+    let VersionedLoop::Induction {
+        iv,
+        iv_ptr,
+        limit,
+        accesses,
+    } = plan
+    else {
+        return Ok(false);
+    };
+    let Stmt::Block { statements, .. } = body else {
+        return Ok(false);
+    };
+    let [Stmt::Expression { expression }, _] = statements.as_slice() else {
+        return Ok(false);
+    };
+    let Expr::IndexSet {
+        object: dst,
+        index: to,
+        value,
+    } = expression
+    else {
+        return Ok(false);
+    };
+    let Expr::IndexGet {
+        object: src,
+        index: from,
+    } = value.as_ref()
+    else {
+        return Ok(false);
+    };
+    if accesses.len() != 2
+        || !is_variable(to, iv)
+        || !is_variable(from, iv)
+        || buffer_name(src) == buffer_name(dst)
+    {
+        return Ok(false);
+    }
+    let (Some(source), Some(destination)) = (buffer_for(fn_ctx, src), buffer_for(fn_ctx, dst))
+    else {
+        return Ok(false);
+    };
+    if source.element != destination.element {
+        return Ok(false);
+    }
+
+    // Evaluate the bound with normal overflow semantics. An empty range must
+    // leave the counter unchanged and need not have a valid starting pointer.
+    let slots = fn_ctx.context.i64_type();
+    let start = fn_ctx
+        .builder
+        .build_load(slots, *iv_ptr, "copy_start")?
+        .into_int_value();
+    let end = emit_expression(fn_ctx, limit)?.value.into_int_value();
+    let nonempty =
+        fn_ctx
+            .builder
+            .build_int_compare(IntPredicate::SLT, start, end, "copy_nonempty")?;
+    let copy = fn_ctx
+        .context
+        .append_basic_block(fn_ctx.function, "while.copy");
+    fn_ctx
+        .builder
+        .build_conditional_branch(nonempty, copy, merge)?;
+    fn_ctx.builder.position_at_end(copy);
+    let read = checked_element_pointer(fn_ctx, buffer_name(src), &source, start, from)?;
+    let write = checked_element_pointer(fn_ctx, buffer_name(dst), &destination, start, to)?;
+    let count = fn_ctx.builder.build_int_sub(end, start, "copy_count")?;
+    // The runtime stores every scalar in an i64 slot, including booleans.
+    let bytes = fn_ctx
+        .builder
+        .build_int_mul(count, slots.const_int(8, false), "copy_bytes")?;
+    fn_ctx.builder.build_memcpy(write, 1, read, 1, bytes)?;
+    fn_ctx.builder.build_store(*iv_ptr, end)?;
     Ok(true)
 }
 
@@ -1929,6 +2017,36 @@ mod tests {
     }
 
     #[test]
+    fn only_plain_copies_between_distinct_buffers_use_memcpy() {
+        let compile = |assignment: &str| {
+            emit_ir(&format!(
+                r#"fun copy_slots(int n) -> int {{
+                var array[int] dst = arrays.fill(0, n);
+                var array[int] src = arrays.fill(1, n);
+                var int i = 0;
+                while (i < n) {{
+                    {assignment}
+                    i = i + 1;
+                }}
+                return i;
+            }}"#
+            ))
+        };
+        let ir = compile("dst[i] = src[i];");
+        assert!(ir.contains("call void @llvm.memcpy"), "{ir}");
+        assert!(ir.contains("scalar_array_out_of_bounds"), "{ir}");
+        for assignment in [
+            "dst[i] = dst[i];",
+            "dst[i] = src[i + 1];",
+            "dst[i] = src[i] + 1;",
+            "dst[i] = src[i]; src[i] = 0;",
+        ] {
+            let ir = compile(assignment);
+            assert!(!ir.contains("@llvm.memcpy"), "{ir}");
+        }
+    }
+
+    #[test]
     fn only_independent_local_array_accesses_get_alias_scopes() {
         let ir = emit_ir(
             r#"fun compute(array[int] input, int n) -> int {
@@ -2031,6 +2149,7 @@ mod tests {
                 var array[int] literal = [1, 2, 3];
                 var array[int] filled = arrays.fill(0, 256);
                 var array[int] sized = arrays.fill(0, (2 * 3));
+                var array[int] oversized = arrays.fill(0, 1048577);
                 var array[int] spread = [1, ...[2, 3], 4, ...[...[5, 6]]];
                 var array[int] spread_empty = [...[]];
                 return literal[0] + filled[0] + sized[0] + spread[5];
@@ -2039,6 +2158,7 @@ mod tests {
         assert_eq!(found.get("literal"), Some(&Some(3)));
         assert_eq!(found.get("filled"), Some(&Some(256)));
         assert_eq!(found.get("sized"), Some(&None));
+        assert_eq!(found.get("oversized"), Some(&None));
         assert_eq!(found.get("spread"), Some(&Some(6)));
         assert_eq!(found.get("spread_empty"), Some(&Some(0)));
     }
