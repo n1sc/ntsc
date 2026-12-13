@@ -253,7 +253,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/llvm-${{ env.LLVM_VERSION }}-x86_64
-          key: macos-x86_64-llvm-${{ env.LLVM_VERSION }}-shared-v1
+          key: macos-x86_64-llvm-${{ env.LLVM_VERSION }}-shared-x86-aarch64-v2
 
       - name: Build LLVM 23 (macOS Intel)
         if: matrix.name == 'macos-x86_64' && steps.intel-llvm.outputs.cache-hit != 'true'
@@ -264,7 +264,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/llvm-${{ env.LLVM_VERSION }}-x86_64
-          key: macos-x86_64-llvm-${{ env.LLVM_VERSION }}-shared-v1
+          key: macos-x86_64-llvm-${{ env.LLVM_VERSION }}-shared-x86-aarch64-v2
 
       - name: Configure LLVM 23 (macOS Intel)
         if: matrix.name == 'macos-x86_64'
