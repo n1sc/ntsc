@@ -42,6 +42,7 @@ fn program_build_reuses_dependencies_and_compiles_only_requested_bridges() {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_ntsc"))
             .arg("run")
             .env("NTSC_CARGO_HOME", root.join("cache"))
+            .env("CARGO_TERM_COLOR", "never")
             .env("CARGO_NET_OFFLINE", "true")
             .current_dir(root)
             .output()
