@@ -24,6 +24,9 @@
 //! Tests construct one around a temp directory instead of mutating the
 //! process environment.
 
+mod maintenance;
+
+pub use maintenance::BuildGuard;
 use std::path::{Path, PathBuf};
 
 use crate::CargoResult;
@@ -143,6 +146,8 @@ pub fn gc(
     force_rebuild: bool,
 ) -> CargoResult<()> {
     root.ensure_layout()?;
+    let lock = root.maintenance_lock()?;
+    lock.lock()?;
     let age =
         std::time::Duration::from_secs(max_age_days.unwrap_or(90).saturating_mul(24 * 60 * 60));
     let cutoff = std::time::SystemTime::now()

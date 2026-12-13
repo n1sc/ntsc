@@ -52,9 +52,9 @@ STAGE="dist/$NAME"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/bin" "$STAGE/lib/ntsc" "$STAGE/share/man/man1"
 
-install -m 755 "$BIN" "$STAGE/bin/ntsc"
-install -m 755 "$PKG" "$STAGE/bin/ntsc-pkg"
-install -m 755 "$LSP" "$STAGE/bin/ntsc-lsp"
+install -s -m 755 "$BIN" "$STAGE/bin/ntsc"
+install -s -m 755 "$PKG" "$STAGE/bin/ntsc-pkg"
+install -s -m 755 "$LSP" "$STAGE/bin/ntsc-lsp"
 install -m 644 "$RUNTIME" "$STAGE/lib/ntsc/libntsc_runtime.a"
 gzip -9 -c "$MAN" > "$STAGE/share/man/man1/ntsc.1.gz"
 install -m 644 LICENSE "$STAGE/LICENSE"
@@ -99,10 +99,11 @@ patchelf --set-rpath '$ORIGIN/../lib/ntsc' "$STAGE/bin/ntsc-lsp"
 for so in "$STAGE"/lib/ntsc/*.so*; do
   [ -f "$so" ] || continue
   chmod u+w "$so"
+  strip --strip-unneeded "$so"
   patchelf --set-rpath '$ORIGIN' "$so"
 done
 
 # ── Assemble the archive ───────────────────────────────────────────────────
-tar -C dist -czf "dist/$NAME.tar.gz" "$NAME"
+tar -C dist -cf - "$NAME" | gzip -9n > "dist/$NAME.tar.gz"
 rm -rf "$STAGE"
 echo "Built dist/$NAME.tar.gz"

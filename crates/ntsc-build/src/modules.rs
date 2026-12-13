@@ -158,6 +158,10 @@ pub struct ModuleInfo {
 
     /// Wall time spent lexing and parsing this module.
     pub parse_duration: Duration,
+    /// True when the unmerged syntax tree came from the incremental cache.
+    pub reused: bool,
+    /// Digest of the source snapshot used to produce this module.
+    pub source_digest: ring::digest::Digest,
 }
 
 /// The merged program plus per-module build information.
@@ -166,6 +170,7 @@ pub struct ModuleLoadResult {
     pub program: Program,
     pub modules: Vec<ModuleInfo>,
     pub graph: ModuleGraph,
+    pending_cache: Vec<(PathBuf, Vec<u8>)>,
 
     /// Source text of every file in the closure, keyed by canonical path.
     pub sources: ntsc_diag::SourceMap,
@@ -181,6 +186,16 @@ pub struct ModuleLoadResult {
 }
 
 impl ModuleLoadResult {
+    /// Publish new syntax trees after preflight checks, under the profile's build lock.
+    pub fn persist_parse_cache(&mut self) -> std::io::Result<()> {
+        for (file, bytes) in self.pending_cache.drain(..) {
+            let tmp = file.with_extension("tmp");
+            fs::write(&tmp, bytes)?;
+            fs::rename(tmp, file)?;
+        }
+        Ok(())
+    }
+
     /// Index of the most specific (smallest) top-level statement whose
     /// merged byte range contains `span`, together with that range's
     /// width.
@@ -232,6 +247,22 @@ pub fn load_program_with_buffers(
     entry: &Path,
     buffers: &HashMap<PathBuf, &str>,
 ) -> Result<ModuleLoadResult, ModuleLoadError> {
+    load(entry, buffers, None)
+}
+
+pub fn load_program_cached(
+    entry: &Path,
+    dir: &Path,
+    compiler: &str,
+) -> Result<ModuleLoadResult, ModuleLoadError> {
+    load(entry, &HashMap::new(), Some((dir, compiler)))
+}
+
+fn load(
+    entry: &Path,
+    buffers: &HashMap<PathBuf, &str>,
+    cache: Option<(&Path, &str)>,
+) -> Result<ModuleLoadResult, ModuleLoadError> {
     let graph = discover_with_buffers(entry, buffers)?;
 
     // Parse all files concurrently; each module is independent once the
@@ -240,25 +271,16 @@ pub fn load_program_with_buffers(
         let handles: Vec<_> = graph
             .files
             .iter()
-            .map(|path| {
-                scope.spawn(move || {
-                    let start = Instant::now();
-                    let parsed = parse_file(path, buffers);
-                    (path.clone(), parsed, start.elapsed())
-                })
-            })
+            .map(|path| scope.spawn(move || parse_file(path, buffers, cache)))
             .collect();
 
         handles
             .into_iter()
             .map(|handle| {
-                let (path, parsed, parse_duration) = handle.join().expect("parser thread panicked");
-                parsed.map(|(source, program)| ParsedModule {
-                    path,
-                    source,
-                    program,
-                    parse_duration,
-                })
+                handle.join().map_err(|_| ModuleLoadError::Io {
+                    path: entry.to_owned(),
+                    source: std::io::Error::other("parser thread panicked"),
+                })?
             })
             .collect::<Result<Vec<_>, _>>()
     })?;
@@ -275,17 +297,24 @@ pub fn load_program_with_buffers(
 
     let ranges = program.statements.iter().map(stmt_byte_range).collect();
 
+    let pending_cache = modules
+        .iter_mut()
+        .filter_map(|m| m.pending.take())
+        .collect();
     let infos = modules
         .into_iter()
         .map(|m| ModuleInfo {
             path: m.path,
             parse_duration: m.parse_duration,
+            reused: m.reused,
+            source_digest: ring::digest::digest(&ring::digest::SHA256, m.source.as_bytes()),
         })
         .collect();
 
     Ok(ModuleLoadResult {
         program,
         modules: infos,
+        pending_cache,
         graph,
         sources,
         origins,
@@ -596,17 +625,70 @@ fn vendored_package(root: &Path, file: &Path) -> Option<PathBuf> {
 fn parse_file(
     path: &Path,
     buffers: &HashMap<PathBuf, &str>,
-) -> Result<(String, Program), ModuleLoadError> {
+    cache: Option<(&Path, &str)>,
+) -> Result<ParsedModule, ModuleLoadError> {
+    let start = Instant::now();
     let source = source_text(path, buffers)?;
+    let slot = cache.map(|(dir, compiler)| {
+        use ring::digest::{Context, SHA256, digest};
+        let file_id = digest(&SHA256, path.as_os_str().as_encoded_bytes());
+        let mut input = Context::new(&SHA256);
+        input.update(compiler.as_bytes());
+        input.update(source.as_bytes());
+        let name: String = file_id
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        (dir.join(name), input.finish())
+    });
+    if let Some((file, key)) = &slot
+        && let Ok(bytes) = fs::read(file)
+        && let Some((header, payload)) = bytes.split_at_checked(64)
+        && &header[..32] == key.as_ref()
+        && &header[32..] == ring::digest::digest(&ring::digest::SHA256, payload).as_ref()
+        && let Ok(tree) = bincode::deserialize(payload)
+    {
+        return Ok(ParsedModule {
+            path: path.to_owned(),
+            program: tree,
+            source,
+            reused: true,
+            parse_duration: start.elapsed(),
+            pending: None,
+        });
+    }
     let tokens = ntsc_lexer::tokenize(&source);
     let program = ntsc_parser::parse(&tokens).map_err(|errors| ModuleLoadError::Parse {
         path: path.to_path_buf(),
         errors,
     })?;
-    Ok((source, program))
+    let pending = if let Some((file, key)) = slot {
+        let mut bytes = vec![0u8; 64];
+        bincode::serialize_into(&mut bytes, &program).map_err(|e| ModuleLoadError::Io {
+            path: file.clone(),
+            source: std::io::Error::other(e),
+        })?;
+        let checksum = ring::digest::digest(&ring::digest::SHA256, &bytes[64..]);
+        bytes[..32].copy_from_slice(key.as_ref());
+        bytes[32..64].copy_from_slice(checksum.as_ref());
+        Some((file, bytes))
+    } else {
+        None
+    };
+    Ok(ParsedModule {
+        path: path.to_owned(),
+        source,
+        program,
+        reused: false,
+        parse_duration: start.elapsed(),
+        pending,
+    })
 }
 
 struct ParsedModule {
+    pending: Option<(PathBuf, Vec<u8>)>,
+    reused: bool,
     path: PathBuf,
     source: String,
     program: Program,

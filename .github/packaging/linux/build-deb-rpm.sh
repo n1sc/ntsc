@@ -32,9 +32,9 @@ done
 STAGE="$PACKAGING/.build"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
-install -m 755 "$BIN" "$STAGE/ntsc"
-install -m 755 "$PKG" "$STAGE/ntsc-pkg"
-install -m 755 "$LSP" "$STAGE/ntsc-lsp"
+install -s -m 755 "$BIN" "$STAGE/ntsc"
+install -s -m 755 "$PKG" "$STAGE/ntsc-pkg"
+install -s -m 755 "$LSP" "$STAGE/ntsc-lsp"
 install -m 644 "$RUNTIME" "$STAGE/libntsc_runtime.a"
 gzip -9 -c "$ROOT/../ntsc.1" > "$STAGE/ntsc.1.gz"
 

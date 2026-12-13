@@ -39,6 +39,7 @@ mkdir -p "$FRAMEWORKS" "$MACOS" "$DMGDIR"
 install -m 755 "$BIN" "$MACOS/ntsc"
 install -m 755 "$PKG" "$MACOS/ntsc-pkg"
 install -m 755 "$LSP" "$MACOS/ntsc-lsp"
+strip -x "$MACOS/ntsc" "$MACOS/ntsc-pkg" "$MACOS/ntsc-lsp"
 
 # The static archive `ntsc build` links every NTSC program against. It goes in
 # Contents/lib/ntsc/ — NOT beside the binary in Contents/MacOS/ — because

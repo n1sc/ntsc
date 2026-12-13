@@ -4,6 +4,7 @@
 
 pub mod context;
 pub mod emit;
+pub mod incremental;
 
 #[cfg(target_env = "msvc")]
 mod msvc_target_init;
@@ -261,10 +262,26 @@ pub fn link_binary_with_extras(
     native_link_args: &[String],
     output_path: &Path,
 ) -> Result<(), CodegenError> {
+    link_objects(
+        &[obj_path.to_path_buf()],
+        runtime_lib,
+        extra_archives,
+        native_link_args,
+        output_path,
+    )
+}
+
+pub fn link_objects(
+    objects: &[PathBuf],
+    runtime_lib: &Path,
+    extra_archives: &[PathBuf],
+    native_link_args: &[String],
+    output_path: &Path,
+) -> Result<(), CodegenError> {
     #[cfg(target_os = "windows")]
     {
         link_windows(
-            obj_path,
+            objects,
             runtime_lib,
             extra_archives,
             native_link_args,
@@ -274,7 +291,7 @@ pub fn link_binary_with_extras(
     #[cfg(not(target_os = "windows"))]
     {
         link_unix(
-            obj_path,
+            objects,
             runtime_lib,
             extra_archives,
             native_link_args,
@@ -285,7 +302,7 @@ pub fn link_binary_with_extras(
 
 #[cfg(not(target_os = "windows"))]
 fn link_unix(
-    obj_path: &Path,
+    objects: &[PathBuf],
     runtime_lib: &Path,
     extra_archives: &[PathBuf],
     native_link_args: &[String],
@@ -306,7 +323,7 @@ fn link_unix(
     command
         .arg("-o")
         .arg(output_path)
-        .arg(obj_path)
+        .args(objects)
         .arg(runtime_lib);
     for archive in extra_archives {
         command.arg(archive);
@@ -322,10 +339,10 @@ fn link_unix(
         // needed for unwinding; only the debug/global symbol tables go away.
         .arg("-s");
 
-    // Each Rust runtime function has its own ELF section. Keep only the
-    // sections reachable from the executable and its native dependencies.
     #[cfg(target_os = "linux")]
     command.arg("-Wl,--gc-sections");
+    #[cfg(target_os = "macos")]
+    command.arg("-Wl,-dead_strip");
 
     // macOS links pthread and dl into libSystem, so the flags are
     // unnecessary there; on other Unix hosts they name real libraries.
@@ -391,7 +408,7 @@ fn command_available(program: &str) -> bool {
 
 #[cfg(target_os = "windows")]
 fn link_windows(
-    obj_path: &Path,
+    objects: &[PathBuf],
     runtime_lib: &Path,
     extra_archives: &[PathBuf],
     native_link_args: &[String],
@@ -399,7 +416,7 @@ fn link_windows(
 ) -> Result<(), CodegenError> {
     match windows_linker() {
         Some(WindowsLinker::BundledLld) => link_with_lld(
-            obj_path,
+            objects,
             runtime_lib,
             extra_archives,
             native_link_args,
@@ -409,10 +426,11 @@ fn link_windows(
             let mut command = std::process::Command::new("link.exe");
             command
                 .arg("/NOLOGO")
+                .arg("/OPT:REF")
                 .arg("/SUBSYSTEM:CONSOLE")
                 .arg("/ENTRY:mainCRTStartup")
                 .arg(format!("/OUT:{}", output_path.display()))
-                .arg(obj_path)
+                .args(objects)
                 .arg(runtime_lib);
             for archive in extra_archives {
                 command.arg(archive);
@@ -460,9 +478,10 @@ fn link_windows(
         Some(WindowsLinker::Gcc) => {
             let mut command = std::process::Command::new("gcc");
             command
+                .arg("-Wl,--gc-sections")
                 .arg("-o")
                 .arg(output_path)
-                .arg(obj_path)
+                .args(objects)
                 .arg(runtime_lib);
             for archive in extra_archives {
                 command.arg(archive);
@@ -483,7 +502,7 @@ fn link_windows(
 
 #[cfg(target_os = "windows")]
 fn link_with_lld(
-    obj_path: &Path,
+    objects: &[PathBuf],
     runtime_lib: &Path,
     extra_archives: &[PathBuf],
     native_link_args: &[String],
@@ -508,7 +527,7 @@ fn link_with_lld(
         .arg("-o")
         .arg(output_path)
         .arg(bin_dir.join("mingw").join("crt2.o"))
-        .arg(obj_path)
+        .args(objects)
         .arg(runtime_lib);
     for archive in extra_archives {
         command.arg(archive);

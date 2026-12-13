@@ -119,6 +119,9 @@ Artifact: `ntsc-bin-<version>-1-x86_64.pkg.tar.zst`
 
 ### macOS (.dmg)
 
+The Intel macOS release builds LLVM from source with the X86 and AArch64
+targets initialized by NTSC. The arm64 release uses Homebrew LLVM.
+
 `make-dmg.sh` wraps the binary in a `ntsc.app` bundle, recursively copies the
 non-system dylib closure (including Homebrew's `llvm@23` libraries) into
 `Contents/Frameworks`, rewrites install names to `@rpath`, ad-hoc code signs,
@@ -202,6 +205,10 @@ Artifacts:
 - `ntsc-<version>-macos-arm64.tar.gz`
 - `ntsc-<version>-macos-x86_64.tar.gz`
 - `ntsc-<version>-windows-x86_64.tar.gz`
+
+Linux and macOS strip the staged executables before packaging. The runtime
+archive keeps its symbol table so the native linker can resolve imported
+functions. Both tarballs use maximum gzip compression.
 
 The Unix archives use a `bin/` + `lib/ntsc/` prefix layout and are made
 relocatable so the bundled libraries resolve wherever the tree is extracted:
