@@ -1,7 +1,7 @@
 use crate::span::Span;
 use crate::token::Token;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub enum TypeAnnotation {
     Int,
 
@@ -69,7 +69,7 @@ pub enum TypeAnnotation {
     Chan(Box<TypeAnnotation>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMutability {
     ReadOnly,
     Mutable,
@@ -135,7 +135,7 @@ impl TypeAnnotation {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct ReturnType {
     pub ty: TypeAnnotation,
     pub arrow_span: Span,

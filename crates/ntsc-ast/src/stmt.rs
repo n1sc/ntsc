@@ -5,7 +5,7 @@ use crate::span::Span;
 use crate::token::Token;
 use crate::types::{TypeAnnotation, ViewMutability};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub enum Stmt {
     Expression {
         expression: Expr,
@@ -274,14 +274,14 @@ pub fn declaration_name(stmt: &Stmt) -> Option<&Token> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct ElifBranch {
     pub condition: Expr,
     pub body: Box<Stmt>,
     pub elif_span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct MatchCase {
     pub value: Expr,
     /// Present when the arm head has variant shape, e.g. `Ok(v)`,
@@ -297,7 +297,7 @@ pub struct MatchCase {
 /// A variant-shaped match arm head: `Variant`, `Variant(a, b)`,
 /// `Enum.Variant`, or `Enum.Variant(a, b)`. A `_` binding matches the
 /// variant while ignoring that payload slot.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct MatchPattern {
     /// The enum name in `Enum.Variant` form; `None` for a bare variant.
     pub qualifier: Option<Token>,
@@ -345,7 +345,7 @@ pub fn variant_head(value: &Expr) -> Option<MatchPattern> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct EnumMember {
     pub name: Token,
     pub value: Option<Expr>,
@@ -354,13 +354,13 @@ pub struct EnumMember {
     pub data_types: Vec<crate::types::TypeAnnotation>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct GenericParam {
     pub name: Token,
     pub bounds: Vec<Token>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct Program {
     pub statements: Vec<Stmt>,
 }

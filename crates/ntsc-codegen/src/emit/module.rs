@@ -37,6 +37,31 @@ pub fn emit_module(
     optimize: bool,
 ) -> Result<(), crate::CodegenError> {
     let _guard = crate::context::CodegenLockGuard::acquire();
+    let module = lower_module(
+        context,
+        target_machine,
+        program,
+        test_mode,
+        report_leaks,
+        optimize,
+        None,
+    )?;
+    if optimize {
+        crate::context::run_optimization_passes(&module, target_machine)?;
+    }
+    crate::context::write_object_file(&module, target_machine, obj_path)
+}
+
+pub(crate) fn lower_module<'ctx>(
+    context: &'ctx Context,
+    target_machine: &crate::context::TargetMachine,
+    program: &Program,
+    test_mode: bool,
+    report_leaks: bool,
+    optimize: bool,
+    mut units: Option<&mut crate::incremental::UnitOwners<'_>>,
+) -> Result<Module<'ctx>, crate::CodegenError> {
+    let _guard = crate::context::CodegenLockGuard::acquire();
 
     take_rust_expressions();
 
@@ -496,6 +521,9 @@ pub fn emit_module(
     }
 
     for stmt in &program.statements {
+        let previous = units
+            .as_ref()
+            .map(|_| (module.get_last_function(), module.get_last_global()));
         match stmt {
             Stmt::Test { name, body } => {
                 emit_test_function(context, &module, name, body)?;
@@ -514,6 +542,9 @@ pub fn emit_module(
                 )?;
             }
             _ => emit_top_level(context, &module, program, stmt)?,
+        }
+        if let (Some(owners), Some((function, global))) = (units.as_mut(), previous) {
+            owners.record(stmt, &module, function, global);
         }
     }
 
@@ -543,13 +574,6 @@ pub fn emit_module(
         eprintln!("{}", module.print_to_string().to_string());
     }
 
-    if optimize {
-        // Where the alloca-based variable slots become SSA registers;
-        // skipping it leaves every loop induction variable on the stack
-        // (~3% vs ~70% speedup).
-        crate::context::run_optimization_passes(&module, target_machine)?;
-    }
-
     RUST_BRIDGES.with_borrow_mut(|bridges| {
         bridges.clear();
         for function in module.get_functions() {
@@ -564,7 +588,7 @@ pub fn emit_module(
             }
         }
     });
-    crate::context::write_object_file(&module, target_machine, obj_path)
+    Ok(module)
 }
 
 /// Recursively collect every `Stmt::Go` (in function bodies, control flow,

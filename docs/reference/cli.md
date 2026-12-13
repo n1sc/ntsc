@@ -56,21 +56,56 @@ name/
 
 ## Build output
 
-Build status lines go to stderr by default. A release build might print:
+Build status lines go to stderr. The compiler reports the entry file, package,
+module count, target and artifact as it works. A successful build ends with
+the time spent in each phase, the profile, total elapsed time and binary size.
 
 ```text
      Loading src/main.nt
-   Compiling ntsc-pkg (11 modules, x86_64-unknown-linux-gnu)
-    Building runtime (crypto,http)
+      Parsed 1 of 11 source files
+   Compiling src/main.nt
+       Built ntsc-pkg (11 modules, 10 code units reused, x86_64-unknown-linux-gnu)
+    Checking runtime (crypto,http)
      Linking build/release/ntsc-pkg
-      Timing load 11 ms, codegen 5.05 s, runtime 64 ms, link 45 ms
-    Finished `release` profile [optimized] in 5.17 s (3.2 MiB binary)
+      Timing load 10 ms, codegen 140 ms, runtime 43 ms, link 61 ms
+    Finished `release` profile [optimized] in 254 ms (3.2 MiB binary)
 ```
 
-Code generation and runtime preparation can overlap. The total on the
-`Finished` line is elapsed wall-clock time. Projects with Rust dependencies
-also report adaptor preparation. With `ntsc run`, a `Running` line names the
-executable and the program can write its own output to stdout.
+Code generation and runtime preparation can overlap. Builds with Rust
+dependencies also report resolution and adaptor compilation.
+`ntsc run` adds a `Running` line before starting the program. Redirecting stderr
+captures the same status lines in plain text.
+
+### Incremental builds
+
+`build`, `run`, `test`, and `watch` reuse parsed files and native objects across
+invocations. A `Compiling` line names a source file whose native code was rebuilt.
+`Fresh` on the executable means the linker was skipped. Release builds can also
+rebuild callers when a dependency's body was available for inlining.
+
+The import graph and diagnostics are checked on every build. After an edit,
+NTSC lowers the merged program to LLVM IR and compares the resulting code
+units. This accounts for changes to inferred types, ownership, and class layout.
+The runtime and Rust adaptors use their own build caches. Projects with explicit
+native linker arguments relink so external library changes are picked up.
+
+Caches live under `build/.incremental/<profile>/`. Test harnesses have separate
+objects and executables. A successful compile removes cached syntax trees for
+files that have left the import graph. `ntsc clean` clears the project cache
+and its binaries. Use it after replacing the system linker or system libraries
+in place.
+
+Source builds share Cargo intermediates across runtime feature sets under
+`target/ntsc-runtime-shared/`. Each feature set keeps a separate runtime
+archive for linking. Installed packages include the runtime.
+
+After a successful build with Rust dependencies, NTSC checks the global
+adaptor build cache at most once a day. It removes builds unused for 90 days,
+then removes the least recently used builds until the cache fits within
+500 MiB. Builds used in the last 24 hours are kept even if the cache exceeds
+that target. Automatic cleanup skips active builds and leaves downloaded
+crates and extracted sources in place. The cache lives in
+`~/.ntsc/cargo/build/` or `$NTSC_CARGO_HOME/build/` when configured.
 
 ## Help and the interactive screen
 

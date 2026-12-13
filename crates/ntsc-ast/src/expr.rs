@@ -2,7 +2,7 @@ use crate::span::Span;
 use crate::token::Token;
 use crate::types::TypeAnnotation;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub enum LiteralValue {
     Nil,
 
@@ -39,7 +39,7 @@ pub fn parse_float_literal(text: &str) -> Option<f64> {
     digits.parse().ok()
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub enum Expr {
     Literal {
         value: LiteralValue,
@@ -253,14 +253,14 @@ pub enum Expr {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct ObjectProperty {
     pub key: String,
     pub value: Expr,
     pub key_span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct FunctionParam {
     pub name: Token,
     pub type_annotation: Option<TypeAnnotation>,

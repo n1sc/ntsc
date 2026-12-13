@@ -18,6 +18,8 @@ ntsc-diag = { path = "../ntsc-diag" }
 # loading Rust-call return types; the previous substring scanner coupled
 # codegen to the emitter's exact whitespace and broke on escaped strings.
 serde_json = "1.0"
+serde = { version = "1", features = ["derive"] }
+ring = "0.17"
 
 # llvm-sys rejects MSVC shared linking and misparses build-machine paths in
 # the archive's static system libraries. build.rs links the shipped C API

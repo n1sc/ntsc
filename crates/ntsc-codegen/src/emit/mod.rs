@@ -1618,12 +1618,15 @@ impl<'ctx, 'm> FunctionContext<'ctx, 'm> {
         &mut self,
         outer: HashMap<String, (PointerValue<'ctx>, Ty)>,
     ) -> Result<(), crate::CodegenError> {
-        let declared: Vec<(String, PointerValue<'ctx>, Ty)> = self
+        let mut declared: Vec<(String, PointerValue<'ctx>, Ty)> = self
             .variables
             .iter()
             .filter(|(name, (ptr, _))| outer.get(*name).is_none_or(|(o, _)| o != ptr))
             .map(|(name, (ptr, ty))| (name.clone(), *ptr, ty.clone()))
             .collect();
+        // Scope-exit drops become LLVM instructions. Keep their order stable
+        // across compiler processes so identical functions have identical IR.
+        declared.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         // A block inside a loop body re-executes every iteration: a slot it
         // binds is re-stored each time, so deferring its value to the
         // function-exit drop frees only the last iteration and leaks the
@@ -1757,6 +1760,7 @@ pub(crate) use helper::*;
 pub(crate) use literal::*;
 pub(crate) use lookup::*;
 pub(crate) use member::*;
+pub(crate) use module::lower_module;
 pub use module::{emit_module, take_rust_bridges};
 mod rust_expression;
 pub(crate) use result_cell::*;

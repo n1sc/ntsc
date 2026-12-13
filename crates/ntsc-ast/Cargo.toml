@@ -4,3 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "AST types for the NTSC (Neutron Type-Safe Compiler) language"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
