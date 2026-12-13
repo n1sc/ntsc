@@ -182,14 +182,9 @@ pub fn resolve_cached(
             registry_dir: cargo_registry_src(),
         });
     }
-    let mut owned = manifest.clone();
-    resolve_and_fetch(
-        cache,
-        project_dir,
-        &mut owned,
-        &project_dir.join("neutron.toml"),
-    )?;
-    resolve(cache, project_dir, &owned)
+    let resolution = resolve(cache, project_dir, manifest)?;
+    crate::manifest::write_lock(project_dir, &resolution.deps)?;
+    Ok(resolution)
 }
 
 /// The canonicalized local directory of a `{ path = ... }` dependency,

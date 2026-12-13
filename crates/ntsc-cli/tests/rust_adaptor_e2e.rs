@@ -15,6 +15,71 @@ fn write(root: &Path, path: &str, contents: &str) {
 }
 
 #[test]
+fn program_build_reuses_dependencies_and_compiles_only_requested_bridges() {
+    let project = Fixture(std::env::temp_dir().join(format!("ntsc_reuse_{}", std::process::id())));
+    let root = &project.0;
+    for name in ["stable_api", "other_api"] {
+        write(
+            root,
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='1.0.0'\nedition='2021'\n"),
+        );
+        write(
+            root,
+            &format!("{name}/src/lib.rs"),
+            "pub fn first() -> i64 { 11 }\npub fn second() -> i64 { 22 }\n",
+        );
+    }
+    let run = |extra: &str, source: &str| {
+        write(
+            root,
+            "neutron.toml",
+            &format!(
+                "[package]\nentry='main.nt'\noutput='demo'\ncompiler='>=0.1.0'\n[experimental]\nrust_modules=true\n[rust-deps]\nstable_api={{path='stable_api'}}\n{extra}\n"
+            ),
+        );
+        write(root, "main.nt", source);
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ntsc"))
+            .arg("run")
+            .env("NTSC_CARGO_HOME", root.join("cache"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            stderr.into_owned(),
+        )
+    };
+    let first = "use @stable_api\nfun main() { say(@stable_api.first()) }";
+    let (out, log) = run("", first);
+    assert!(out.trim_end().ends_with("11"));
+    assert!(log.contains("Compiling stable_api "), "{log}");
+    let bridge = root.join(".ntsc/.bundle/src/ntsc_bridge_stable_api.rs");
+    let compiled = std::fs::read_to_string(&bridge).unwrap();
+    assert!(compiled.contains("ntsc_adaptor_stable_api_first("));
+    assert!(!compiled.contains("ntsc_adaptor_stable_api_second("));
+    assert!(!compiled.contains("ntsc_adaptor_stable_api_first_async("));
+
+    let (out, log) = run(
+        "other_api={path='other_api'}",
+        "use @stable_api\nuse @other_api\nfun main() { say(@stable_api.second() + @other_api.first()) }",
+    );
+    assert!(out.trim_end().ends_with("33"), "{out}");
+    assert!(!log.contains("Compiling stable_api "), "{log}");
+    assert!(log.contains("Compiling other_api "), "{log}");
+
+    let (out, _) = run("", first);
+    assert!(out.trim_end().ends_with("11"));
+    let manifest = std::fs::read_to_string(root.join(".ntsc/.bundle/Cargo.toml")).unwrap();
+    assert!(!manifest.contains("other_api"));
+    let (_, log) = run("", first);
+    assert!(!log.contains("Compiling ntsc-adaptor-"), "{log}");
+}
+
+#[test]
 fn shared_layouts_and_borrowed_receivers_survive_cross_adaptor_calls() {
     let root =
         Fixture(std::env::temp_dir().join(format!("ntsc_shared_layouts_{}", std::process::id())));

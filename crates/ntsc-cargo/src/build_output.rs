@@ -6,6 +6,25 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub(crate) fn configure_cargo(
+    command: &mut Command,
+    shared: Option<&CacheRoot>,
+) -> CargoResult<()> {
+    if let Some(cache) = shared {
+        let dir = cache.shared_build_dir();
+        crate::cache::touch_last_use(&dir)?;
+        command.env("CARGO_BUILD_BUILD_DIR", dir);
+    }
+    if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+        let jobs = std::thread::available_parallelism().map_or(1, |n| n.get().min(2));
+        command.env("CARGO_BUILD_JOBS", jobs.to_string());
+    }
+    if std::env::var_os("CARGO_INCREMENTAL").is_none() {
+        command.env("CARGO_INCREMENTAL", "0");
+    }
+    Ok(())
+}
+
 pub(crate) struct BuildOutput {
     pub directory: PathBuf,
     pub features: BTreeSet<String>,
@@ -35,6 +54,7 @@ pub(crate) fn expanded(
 ) -> CargoResult<String> {
     let probe = probe_manifest(project, name, manifest)?;
     let mut command = Command::new("cargo");
+    configure_cargo(&mut command, Some(cache))?;
     command
         .args(["rustc", "--lib", "--manifest-path"])
         .arg(probe)
@@ -46,6 +66,7 @@ pub(crate) fn expanded(
     if release {
         command.arg("--release");
     }
+    crate::cache::touch_last_use(&cache.build_dir().join("api-expansion"))?;
     let output = command.args(["--", "-Zunpretty=expanded"]).output()?;
     if !output.status.success() {
         return Err(CargoError(format!(
@@ -67,6 +88,7 @@ pub(crate) fn read(
 ) -> CargoResult<BuildOutput> {
     let probe = probe_manifest(project, name, manifest)?;
     let mut command = Command::new("cargo");
+    configure_cargo(&mut command, Some(cache))?;
     command
         .args([
             "check",
@@ -82,6 +104,7 @@ pub(crate) fn read(
     }
     // Use Cargo's freshness checks on every visit. A build script can
     // depend on an environment variable or an input outside the crate.
+    crate::cache::touch_last_use(&cache.build_dir().join("api-discovery"))?;
     let output = command.output()?;
     if !output.status.success() {
         return Err(CargoError(format!(

@@ -511,25 +511,18 @@ in this order:
    label list, and the LSP completion list in
    `crates/ntsc-lsp/src/stdlib.rs` if the shape is callable by name.
 
-Keep the generated manifest a pure function of the discovered API: entries
-sorted, no timestamps, no absolute paths. `ntsc build` keys its adaptor cache
-on the crate, version, target, profile, and features, and rebuilds when
-`schema_version` or any generated file changes — so a non-deterministic
-manifest defeats the cache.
-
 ## Keeping autogen fast
 
-Broad coverage must not make every edit rescan and rebuild every dependency.
-The current generator skips API discovery when its input fingerprint matches,
-rewrites outputs only when their bytes change, and bundles multiple adaptors
-into one Cargo build graph. These are a starting point, not a claim that
-cold generation or unchanged builds are already fast enough.
+Neutron keeps the complete API in each generated adaptor and export manifest
+for documentation and editor support. After code generation, the CLI compiles
+the function bridges referenced by the program, including synchronous helpers
+for offloaded calls. Cargo checks for changes to dependencies and build scripts
+on each build. Unchanged generated files keep their modification times.
 
-Further work should measure cold generation, unchanged warm builds, and
-single-dependency edits separately. Improve shared discovery, incremental
-invalidation, and artifact reuse rather than replacing slow generation with
-manual binders. See the [performance goals](../reference/rust-autogen.md#performance-goals)
-for the development direction and validation criteria.
+Adaptor builds and discovery use up to two Cargo jobs by default and disable
+incremental compilation. Set `CARGO_BUILD_JOBS` or `CARGO_INCREMENTAL` to
+override those defaults. Cargo still reuses compiled dependencies across builds.
+Use `ntsc cargo gc --dry-run` to preview stale cache entries.
 
 ## Testing an adaptor
 

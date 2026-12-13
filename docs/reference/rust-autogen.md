@@ -27,8 +27,10 @@ Per project, under `<project>/.ntsc/<crate>/`:
 
 Heavy artifacts live outside the project in the global cache
 (`~/.ntsc/cargo`, or `$NTSC_CARGO_HOME` when set): compressed
-`.crate` archives, extracted sources, and compiled adaptor archives
-under `build/<crate>-<version>/<target>-<key>/`.
+`.crate` archives, extracted sources, and compiled artifacts.
+Cargo shares intermediate files in `build/shared/<target>/`. Each project
+keeps its final archives under `build/bundle/`. Standalone adaptor builds
+use `build/<crate>-<version>/<target>-<key>/`.
 
 ## Scope and no-binder policy
 
@@ -252,15 +254,12 @@ order. Identical APIs produce identical bytes.
 
 ## Freshness
 
-Generation is idempotent: files are rewritten only when their bytes
-change, so unchanged APIs never bump mtimes. A cached archive
-rebuilds when any of these hold: the archive is missing, the export
-manifest's `schema_version` differs from the generator's, or any of
-`src/lib.rs`, `Cargo.toml`, `<crate>.export.json` is newer than the
-archive.
+Neutron writes generated files only when their contents change. The CLI
+selects bridges from the declarations in the compiled LLVM module and
+includes only dependencies from the current manifest. Cargo tracks changes
+to the selected bridges, dependency graph, features, and build scripts.
 
-The global-cache key for one build is a stable hash of the crate
-name, crate version, target triple, profile, and sorted dependency
-features (plus a `tokio` marker when async bridges need the
-runtime). Machine-specific absolute paths never participate, so the
-same dependency shares one cache entry across checkouts.
+Project paths, compiler identity, host, and profile distinguish final
+archives. Scoped Rust expressions also have a specialization key so
+concurrent links can use different function bodies. Cache cleanup checks
+the last use of each build independently.

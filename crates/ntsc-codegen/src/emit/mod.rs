@@ -1757,7 +1757,7 @@ pub(crate) use helper::*;
 pub(crate) use literal::*;
 pub(crate) use lookup::*;
 pub(crate) use member::*;
-pub use module::emit_module;
+pub use module::{emit_module, take_rust_bridges};
 mod rust_expression;
 pub(crate) use result_cell::*;
 pub(crate) use runtime::*;

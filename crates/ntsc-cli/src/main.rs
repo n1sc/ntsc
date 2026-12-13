@@ -1406,8 +1406,15 @@ fn rust_dep_archives(
     // `cmd_build` — before codegen, so the export manifests exist. This step
     // only compiles those generated crates into linkable archives; the cached
     // adaptors keep the whole build fast on rebuild.
-    ntsc_cargo::build::build_with_expressions(&cache, project_dir, release, &expressions)
-        .map_err(|e| CliError::Plain(e.to_string()))
+    ntsc_cargo::build::build_program_adaptors(
+        &cache,
+        project_dir,
+        release,
+        &expressions,
+        &manifest,
+        &ntsc_codegen::emit::take_rust_bridges(),
+    )
+    .map_err(|e| CliError::Plain(e.to_string()))
 }
 
 /// Run the package-manager executable installed beside `ntsc`.

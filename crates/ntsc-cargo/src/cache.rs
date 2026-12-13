@@ -14,7 +14,9 @@
 //!   registry/src/
 //!     foo-1.2.3/                 ← extracted source when needed
 //!   build/
-//!     foo-1.2.3/<target>-<features-hash>/  ← compiled adaptor artifacts
+//!     foo-1.2.3/<target>-<features-hash>/  ← standalone adaptor artifacts
+//!     bundle/<target>-<project-hash>/      ← program archives
+//!     shared/<target>/                     ← Cargo intermediates
 //! ```
 //!
 //! [`CacheRoot`] carries the root explicitly so callers decide where it
@@ -66,6 +68,14 @@ impl CacheRoot {
     /// Directory holding compiled adaptor artifacts.
     pub fn build_dir(&self) -> PathBuf {
         self.0.join("build")
+    }
+
+    pub(crate) fn shared_build_dir(&self) -> PathBuf {
+        self.build_dir().join("shared").join(format!(
+            "{}-{}",
+            std::env::consts::ARCH,
+            std::env::consts::OS
+        ))
     }
 
     /// The archive filename cargo uses for one crate version.
@@ -138,32 +148,101 @@ pub fn gc(
     let cutoff = std::time::SystemTime::now()
         .checked_sub(age)
         .unwrap_or(std::time::UNIX_EPOCH);
-    for dir in [
-        root.registry_cache_dir(),
-        root.registry_src_dir(),
-        root.build_dir(),
-    ] {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let last_use = path.join(LAST_USE_MARKER);
-            let modified = std::fs::metadata(&last_use)
-                .and_then(|metadata| metadata.modified())
-                .or_else(|_| entry.metadata().and_then(|metadata| metadata.modified()))
-                .unwrap_or(std::time::SystemTime::now());
-            if (force_rebuild && dir == root.build_dir()) || modified < cutoff {
-                if dry_run {
-                    println!("would remove {}", path.display());
-                } else if path.is_dir() {
-                    std::fs::remove_dir_all(path)?;
-                } else {
-                    std::fs::remove_file(path)?;
+    for dir in [root.registry_cache_dir(), root.registry_src_dir()] {
+        for entry in std::fs::read_dir(dir)? {
+            prune_entry(&entry?, cutoff, dry_run)?;
+        }
+    }
+    for group in std::fs::read_dir(root.build_dir())? {
+        let group = group?;
+        let path = group.path();
+        if force_rebuild {
+            remove_entry(&group, dry_run)?;
+        } else if !group.file_type()?.is_dir()
+            || group.file_name() == "api-discovery"
+            || group.file_name() == "api-expansion"
+        {
+            prune_entry(&group, cutoff, dry_run)?;
+        } else {
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                if group.file_name() == "shared" && entry.file_type()?.is_dir() {
+                    prune_bundle_archives(&entry.path(), cutoff, dry_run)?;
                 }
+                prune_entry(&entry, cutoff, dry_run)?;
             }
         }
+    }
+    Ok(())
+}
+
+// Cargo keeps a hard link under deps even after a project replaces its
+// final archive. Other projects may keep the shared directory hot forever.
+fn prune_bundle_archives(
+    shared: &Path,
+    cutoff: std::time::SystemTime,
+    dry_run: bool,
+) -> CargoResult<()> {
+    for profile in ["debug", "release"] {
+        let profile = shared.join(profile);
+        let dir = profile.join("deps");
+        if profile.is_symlink() || dir.is_symlink() {
+            continue;
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let archive = name.starts_with("libntsc_adaptor_bundle") && name.ends_with(".a")
+                || name.starts_with("ntsc_adaptor_bundle") && name.ends_with(".lib");
+            if !archive {
+                continue;
+            }
+            let metadata = entry.metadata()?;
+            if metadata.is_file() && metadata.modified()? < cutoff && metadata.accessed()? < cutoff
+            {
+                remove_entry(&entry, dry_run)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prune_entry(
+    entry: &std::fs::DirEntry,
+    cutoff: std::time::SystemTime,
+    dry_run: bool,
+) -> CargoResult<()> {
+    let modified = if entry.file_type()?.is_dir() {
+        match std::fs::metadata(entry.path().join(LAST_USE_MARKER)) {
+            Ok(marker) => marker.modified()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                entry.metadata()?.modified()?
+            }
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        entry.metadata()?.modified()?
+    };
+    if modified < cutoff {
+        remove_entry(entry, dry_run)?;
+    }
+    Ok(())
+}
+
+fn remove_entry(entry: &std::fs::DirEntry, dry_run: bool) -> CargoResult<()> {
+    let path = entry.path();
+    if dry_run {
+        println!("would remove {}", path.display());
+    } else if entry.file_type()?.is_dir() {
+        std::fs::remove_dir_all(path)?;
+    } else {
+        std::fs::remove_file(path)?;
     }
     Ok(())
 }
@@ -208,6 +287,58 @@ mod tests {
         touch_last_use(&artifact).unwrap();
         assert!(artifact.join(".last-use").is_file());
         let _ = std::fs::remove_dir_all(root.path());
+    }
+
+    #[test]
+    fn gc_ages_individual_builds_without_evicting_active_siblings() {
+        let root =
+            CacheRoot::at(std::env::temp_dir().join(format!("ntsc_gc_{}", std::process::id())));
+        let bundle = root.build_dir().join("bundle");
+        let active = bundle.join("active");
+        let stale = bundle.join("stale");
+        touch_last_use(&active).unwrap();
+        touch_last_use(&stale).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(stale.join(LAST_USE_MARKER))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        gc(&root, true, Some(1), false).unwrap();
+        assert!(stale.exists());
+        gc(&root, false, Some(1), false).unwrap();
+        assert!(active.exists());
+        assert!(!stale.exists());
+        gc(&root, false, Some(1), true).unwrap();
+        assert!(!bundle.exists());
+        std::fs::remove_dir_all(root.path()).unwrap();
+    }
+
+    #[test]
+    fn gc_prunes_old_bundle_archives_in_an_active_shared_cache() {
+        let root = CacheRoot::at(
+            std::env::temp_dir().join(format!("ntsc_gc_shared_{}", std::process::id())),
+        );
+        let shared = root.shared_build_dir();
+        let deps = shared.join("debug/deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        touch_last_use(&shared).unwrap();
+        let obsolete = deps.join("libntsc_adaptor_bundle-old.a");
+        let dependency = deps.join("libother.a");
+        for path in [&obsolete, &dependency] {
+            std::fs::File::create(path)
+                .unwrap()
+                .set_times(
+                    std::fs::FileTimes::new()
+                        .set_accessed(std::time::UNIX_EPOCH)
+                        .set_modified(std::time::UNIX_EPOCH),
+                )
+                .unwrap();
+        }
+        gc(&root, false, Some(1), false).unwrap();
+        assert!(dependency.exists());
+        assert!(!obsolete.exists());
+        std::fs::remove_dir_all(root.path()).unwrap();
     }
 
     #[test]
