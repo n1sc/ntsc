@@ -747,7 +747,7 @@ fn run_cargo_build(
         Ok((output.status.success(), stderr_log, args))
     };
 
-    println!("  Compiling adaptor {name}...");
+    eprintln!("   Compiling adaptor {name}");
 
     // Try online first so a newer patch release can still be picked up;
     // fall back to offline when the registry is unreachable (sandboxed

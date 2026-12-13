@@ -835,6 +835,7 @@ dependencies = [
  "ntsc-typeck",
  "pulldown-cmark",
  "ratatui",
+ "toml",
 ]
 
 [[package]]
