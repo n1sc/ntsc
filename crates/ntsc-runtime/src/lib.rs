@@ -600,6 +600,53 @@ pub extern "C" fn ntsc_shared_object_put(
     registry::shared_object_put(ptr, drop_fn, tag)
 }
 
+/// Transfer a live receiver borrow to a handle for its returned reference.
+///
+/// # Safety
+///
+/// The caller must own one matching receiver borrow. The pointer must denote
+/// a properly tagged value valid for the lifetime of that borrow. A successful
+/// transfer consumes the borrow. A failed transfer leaves it with the caller.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ntsc_shared_object_project(
+    parent: i64,
+    ptr: *mut std::ffi::c_void,
+    tag: u64,
+    exclusive: bool,
+    writable: bool,
+) -> i64 {
+    registry::shared_object_project(parent, ptr, tag, exclusive, writable)
+}
+
+/// Transfer object borrows to one projected child handle.
+///
+/// # Safety
+///
+/// Both arrays must have `count` readable entries. Each handle must correspond
+/// to a live borrow of the indicated kind. The tagged pointee must remain valid
+/// while all those borrows are held. Success consumes them all.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ntsc_shared_object_project_many(
+    handles: *const i64,
+    exclusive: *const u8,
+    count: usize,
+    ptr: *mut std::ffi::c_void,
+    tag: u64,
+    writable: bool,
+) -> i64 {
+    if handles.is_null() || exclusive.is_null() || count == 0 {
+        return 0;
+    }
+    let handles = unsafe { std::slice::from_raw_parts(handles, count) };
+    let kinds = unsafe { std::slice::from_raw_parts(exclusive, count) };
+    let parents = handles
+        .iter()
+        .zip(kinds)
+        .map(|(&id, &kind)| (id, kind != 0))
+        .collect();
+    registry::shared_object_project_many(parents, ptr, tag, writable)
+}
+
 /// Borrow the shared value behind `id` after checking `tag`: retains and
 /// returns its pointer (null on mismatch). The caller must call
 /// `ntsc_shared_object_release` after use.
@@ -1034,12 +1081,118 @@ pub extern "C" fn ntsc_async_sleep_poll(id: i64) -> i8 {
     registry::async_sleep_poll(id)
 }
 
+type IntCallback = extern "C" fn(i64) -> i64;
+// Only compiled functions with no stack environment enter this table. A Rust
+// caller can keep the key or invoke it on a different thread. Release the lock
+// before calling Neutron so a callback can register and invoke another one.
+static INT_CALLBACKS: std::sync::Mutex<Vec<IntCallback>> = std::sync::Mutex::new(Vec::new());
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ntsc_callback_i64_register(function: IntCallback) -> i64 {
+    let mut callbacks = INT_CALLBACKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = callbacks
+        .iter()
+        .position(|f| std::ptr::fn_addr_eq(*f, function))
+    {
+        return (i + 1) as i64;
+    }
+    callbacks.push(function);
+    callbacks.len() as i64
+}
+
+mod owned_callback;
+
+type ScopedCallback = extern "C" fn(i64, *mut std::ffi::c_void) -> i64;
+thread_local! {
+    static SCOPED_CALLBACKS: std::cell::RefCell<std::collections::HashMap<i64, (ScopedCallback, *mut std::ffi::c_void)>> = Default::default();
+}
+
+fn next_callback_key() -> i64 {
+    static NEXT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+    NEXT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ntsc_callback_i64_scope(
+    function: ScopedCallback,
+    env: *mut std::ffi::c_void,
+) -> i64 {
+    let key = next_callback_key();
+    SCOPED_CALLBACKS.with_borrow_mut(|entries| entries.insert(key, (function, env)));
+    key
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ntsc_callback_i64_end(key: i64) {
+    if key < 0
+        && SCOPED_CALLBACKS
+            .with_borrow_mut(|entries| entries.remove(&key))
+            .is_none()
+    {
+        owned_callback::release(key);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ntsc_callback_i64_invoke(key: i64, value: i64) -> i64 {
+    if key < 0 {
+        // Release the registry borrow before invoking Neutron: callbacks may reenter Rust.
+        return match SCOPED_CALLBACKS.with_borrow(|entries| entries.get(&key).copied()) {
+            Some((callback, env)) if ntsc_exception_pending() == 0 => callback(value, env),
+            Some(_) => 0,
+            None if ntsc_exception_pending() != 0 => 0,
+            None => owned_callback::invoke(key, value).unwrap_or_else(|| {
+                ntsc_throw(registry::put_string("expired Rust callback".to_owned()))
+            }),
+        };
+    }
+    let callback = usize::try_from(key)
+        .ok()
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| {
+            INT_CALLBACKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(i)
+                .copied()
+        });
+    match callback {
+        Some(function) if ntsc_exception_pending() == 0 => function(value),
+        Some(_) => 0,
+        None => ntsc_throw(registry::put_string("invalid Rust callback key".to_owned())),
+    }
+}
+
 /// Register an offloaded-blocking future: `work(arg)` runs on the worker pool
 /// and its result handle is yielded once the job completes. Returns the
 /// future handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn ntsc_async_op_new(work: extern "C" fn(i64) -> i64, arg: i64) -> i64 {
     registry::async_op_new(Box::new(move || work(arg)))
+}
+
+/// Run cleanup exactly once after work or when an unpolled operation is dropped.
+#[unsafe(no_mangle)]
+pub extern "C" fn ntsc_async_op_new_owned(
+    work: extern "C" fn(i64) -> i64,
+    arg: i64,
+    cleanup: extern "C" fn(i64),
+) -> i64 {
+    struct Job {
+        arg: i64,
+        cleanup: extern "C" fn(i64),
+    }
+    impl Drop for Job {
+        fn drop(&mut self) {
+            (self.cleanup)(self.arg);
+        }
+    }
+    let job = Job { arg, cleanup };
+    registry::async_op_new(Box::new(move || {
+        let result = work(job.arg);
+        drop(job);
+        result
+    }))
 }
 
 /// Poll an offloaded-blocking future. The first poll starts the job on the
@@ -1062,6 +1215,28 @@ pub extern "C" fn ntsc_async_op_result(id: i64) -> i64 {
         return NULL;
     }
     result
+}
+
+/// Store every scalar bit pattern (including negative floats and integers)
+/// in an owned result handle. A cancelled worker drops the outcome normally.
+#[unsafe(no_mangle)]
+pub extern "C" fn ntsc_async_scalar_pack(value: i64) -> i64 {
+    let message = ntsc_exception_take_message();
+    let outcome = match registry::take_string(message) {
+        Some(message) => Err(message),
+        None => Ok(value),
+    };
+    registry::put_opaque(outcome)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ntsc_async_scalar_result(id: i64) -> i64 {
+    let handle = registry::async_op_result(id);
+    match registry::take_opaque::<Result<i64, String>>(handle) {
+        Some(Ok(value)) => value,
+        Some(Err(message)) => ntsc_throw(registry::put_string(message)),
+        None => NULL,
+    }
 }
 
 /// Drop an offloaded-blocking future handle.
@@ -1755,6 +1930,21 @@ mod tests {
         assert_eq!(taken, borrowed);
         assert_eq!(ntsc_exception_pending(), 0);
         ntsc_string_drop(taken);
+    }
+
+    #[test]
+    fn noncapturing_callback_registration_survives_a_thread_handoff() {
+        extern "C" fn double(n: i64) -> i64 {
+            n * 2
+        }
+        let key = ntsc_callback_i64_register(double);
+        let result = std::thread::spawn(move || {
+            assert_eq!(ntsc_callback_i64_register(double), key);
+            ntsc_callback_i64_invoke(key, 21)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(result, 42);
     }
 
     #[test]

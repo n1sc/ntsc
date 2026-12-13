@@ -70,6 +70,8 @@ fn main() -> CargoResult<()> {
                 source: &source,
                 requested_features: features.as_ref(),
                 dependency_spec: dependency_spec.as_ref(),
+                release: false,
+                compiler_discovery: false,
             },
         )?;
         writeln!(output, "{}", directory.join("Cargo.toml").display())?;

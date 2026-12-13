@@ -2,6 +2,14 @@
 
 use super::*;
 
+thread_local! {
+    static RUST_BRIDGES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+pub fn take_rust_bridges() -> HashSet<String> {
+    RUST_BRIDGES.take()
+}
+
 fn extern_declarations(program: &Program) -> Vec<&Stmt> {
     let mut declarations = Vec::new();
     for statement in &program.statements {
@@ -29,6 +37,8 @@ pub fn emit_module(
     optimize: bool,
 ) -> Result<(), crate::CodegenError> {
     let _guard = crate::context::CodegenLockGuard::acquire();
+
+    take_rust_expressions();
 
     // Release builds wrap on overflow like C and Go; debug builds keep the
     // catchable exception so a mistake surfaces where it happens.
@@ -540,6 +550,20 @@ pub fn emit_module(
         crate::context::run_optimization_passes(&module, target_machine)?;
     }
 
+    RUST_BRIDGES.with_borrow_mut(|bridges| {
+        bridges.clear();
+        for function in module.get_functions() {
+            if let Ok(symbol) = function.get_name().to_str()
+                && symbol.starts_with("ntsc_adaptor_")
+            {
+                bridges.insert(symbol.to_owned());
+                // Offloaded wrappers call the synchronous bridge in Rust.
+                if let Some(core) = symbol.strip_suffix("_async") {
+                    bridges.insert(core.to_owned());
+                }
+            }
+        }
+    });
     crate::context::write_object_file(&module, target_machine, obj_path)
 }
 
@@ -766,7 +790,9 @@ pub(crate) fn emit_top_level<'ctx>(
             body,
             ..
         } => {
-            emit_function(context, module, name, params, return_type, body)?;
+            super::with_local_object_types(|| {
+                emit_function(context, module, name, params, return_type, body)
+            })?;
         }
         Stmt::AsyncFunction { .. } => {}
         Stmt::Class {

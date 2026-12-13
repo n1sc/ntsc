@@ -18,6 +18,7 @@
 
 pub mod adaptor;
 pub mod build;
+mod build_output;
 pub mod cache;
 pub mod coverage;
 pub mod doc;
@@ -25,6 +26,7 @@ pub mod fetch;
 pub mod manifest;
 pub mod metadata;
 pub mod resolve;
+mod rust_expression;
 pub mod toolchain;
 
 use std::path::Path;

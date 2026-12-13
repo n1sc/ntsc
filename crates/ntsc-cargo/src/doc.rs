@@ -109,7 +109,7 @@ fn generate_doc(project_dir: &Path, raw_name: &str, browser: BrowserAction) -> C
         println!("{}", manifest_summary(&value));
         println!("  source: {}", export_path.display());
         println!("  refresh: ntsc build");
-        let html = format_export_html(&content, locked_version);
+        let html = format_export_html(&value, locked_version);
         let out_path = deps_dir.join(&name).join(format!("{name}.export.html"));
         std::fs::write(&out_path, html)?;
         println!("wrote {}", out_path.display());
@@ -119,107 +119,56 @@ fn generate_doc(project_dir: &Path, raw_name: &str, browser: BrowserAction) -> C
         return Ok(());
     }
 
-    let mut live = Vec::new();
-    if let Some(manifest) = manifest.as_ref()
-        && manifest.rust_deps.contains_key(&name)
-    {
-        // Preferred source is the `~/.ntsc/cargo` cache; fall back to
-        // `~/.cargo` registry.
-        if let Some(locked) = locked.as_ref().and_then(|l| l.version_for(&name)) {
-            let cache_root = cache::CacheRoot::from_env();
-            let cached_src = cache_root.crate_src_path(&name, locked);
-            if cached_src.is_dir() {
-                live = adaptor::discover_public_functions(&cached_src);
-            }
-        }
-        if live.is_empty() {
-            // Fall back to the cargo registry src (e.g. `~/.cargo/registry`).
-            let cargo_home = std::env::var_os("CARGO_HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| {
-                    std::env::var_os("HOME")
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_else(|| std::path::PathBuf::from("."))
-                        .join(".cargo")
-                        .join("registry")
-                        .join("src")
-                });
-            // Walk the registry src for the crate.
-            if let Ok(entries) = std::fs::read_dir(&cargo_home) {
-                for host in entries.flatten() {
-                    let candidate = host.path().join(format!("{name}-*"));
-                    // We don't have glob, so just check if any dir starts with `name-`.
-                    if let Ok(host_entries) = std::fs::read_dir(host.path()) {
-                        for e in host_entries.flatten() {
-                            if e.file_name()
-                                .to_string_lossy()
-                                .starts_with(&format!("{name}-"))
-                            {
-                                let src = e.path();
-                                let mut found = adaptor::discover_public_functions(&src);
-                                if !found.is_empty() {
-                                    live.append(&mut found);
-                                }
-                            }
-                        }
-                    }
-                    let _ = candidate;
-                }
-            }
-            // Also try the `~/.cargo/registry/src` without host subdir (some setups).
-            if live.is_empty()
-                && let Ok(entries) = std::fs::read_dir(&cargo_home)
-            {
-                for e in entries.flatten() {
-                    if e.file_name()
-                        .to_string_lossy()
-                        .starts_with(&format!("{name}-"))
-                    {
-                        let mut found = adaptor::discover_public_functions(&e.path());
-                        if !found.is_empty() {
-                            live.append(&mut found);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // De-duplicate live.
-    {
-        let mut seen = std::collections::HashSet::new();
-        let mut uniq = Vec::new();
-        for f in live.clone() {
-            if seen.insert(f.name.clone()) {
-                uniq.push(f);
-            }
-        }
-        live = uniq;
-    }
-
-    if !live.is_empty() {
-        println!("(no export manifest yet at {})", export_path.display());
-        println!("Source API preview (not a generated adaptor; default-feature discovery):\n");
-        for f in &live {
-            println!(
-                "  @{module_name}.{}({}) -> {}{}",
-                f.name,
-                format_params(&f.params),
-                ret_label(&f.ret),
-                if f.is_async {
-                    "  (call with await)"
+    let dependency = manifest.as_ref().and_then(|m| m.rust_deps.get(&name));
+    if let Some(spec) = dependency {
+        let source = if let Some(path) = spec.path_spec() {
+            Some(project_dir.join(path))
+        } else {
+            locked_version.and_then(|version| {
+                let cached = cache::CacheRoot::from_env().crate_src_path(&name, version);
+                if cached.is_dir() {
+                    Some(cached)
                 } else {
-                    ""
+                    crate::fetch::locate_crate_source(
+                        &name,
+                        version,
+                        &crate::resolve::cargo_registry_src(),
+                    )
+                    .ok()
                 }
-            );
+            })
+        };
+        if let Some(source) = source.filter(|src| src.is_dir()) {
+            let features = adaptor::feature_set_for_spec(&source, spec);
+            let api = adaptor::discover_public_api_with_features(&source, Some(&features));
+            println!("Source preview for the selected dependency features");
+            for f in api.functions {
+                let args = f
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, kind)| {
+                        let name = f
+                            .param_names
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| format!("arg{}", i + 1));
+                        format!("{name}: {}", friendly_type(&adaptor::param_type_name(kind)))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let prefix = if f.is_async { "await " } else { "" };
+                println!(
+                    "  {prefix}@{module_name}.{}({args}) → {}",
+                    f.name,
+                    friendly_type(&adaptor::ret_type_name(&f.ret))
+                );
+            }
         }
-        println!("\nRun `ntsc cargo install {name}` or `ntsc build` to generate the export.");
-    } else {
-        println!("(no export manifest yet at {})", export_path.display());
-        println!("Run `ntsc cargo install {name}` or `ntsc build` to generate it.");
-        println!();
-        println!("No exported functions are available until the crate is installed and adapted.");
     }
-
+    println!(
+        "Run `ntsc build` and then `ntsc cargo doc {name}` for the reference to the generated API."
+    );
     Ok(())
 }
 
@@ -256,7 +205,7 @@ fn manifest_summary(value: &serde_json::Value) -> String {
         .and_then(serde_json::Value::as_array)
         .map_or(0, Vec::len);
     format!(
-        "API: {} callable functions ({} synchronous, {} async), {} not exposed, {} callbacks",
+        "API: {} generated calls ({} synchronous, {} async), {} without a generated call, {} callbacks",
         typed,
         typed.saturating_sub(async_count),
         async_count,
@@ -285,24 +234,6 @@ fn neutron_module_name(name: &str) -> String {
 
 fn short_alias(name: &str) -> String {
     name.split(['_', '-']).next().unwrap_or(name).to_string()
-}
-
-/// Render a function's parameter list as `a0: string, a1: bytes, ...`.
-fn format_params(params: &[adaptor::ParamKind]) -> String {
-    params
-        .iter()
-        .enumerate()
-        .map(|(i, kind)| format!("a{i}: {}", param_label(kind)))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn param_label(kind: &adaptor::ParamKind) -> String {
-    adaptor::param_type_name(kind)
-}
-
-fn ret_label(kind: &adaptor::RetKind) -> String {
-    adaptor::ret_type_name(kind)
 }
 
 fn is_builtin_module(name: &str) -> bool {
@@ -353,15 +284,13 @@ fn friendly_type(label: &str) -> String {
         .strip_prefix("object[")
         .and_then(|s| s.strip_suffix(']'))
     {
-        let _ = inner;
-        return "object".to_string();
+        return inner.to_owned();
     }
     if let Some(inner) = label
         .strip_prefix("callback[")
         .and_then(|s| s.strip_suffix(']'))
     {
-        let _ = inner;
-        return "callback".to_string();
+        return format!("{inner} callback");
     }
     if let Some(inner) = label
         .strip_prefix("option[")
@@ -375,271 +304,316 @@ fn friendly_type(label: &str) -> String {
     {
         return format!("array[{}]", friendly_type(inner));
     }
-    label.to_string()
+    if let Some((params, output)) = label
+        .strip_prefix("static ")
+        .unwrap_or(label)
+        .strip_prefix("fn(")
+        .and_then(|s| s.split_once(")->"))
+    {
+        return format!(
+            "fun({}) -> {output}",
+            params.split(',').collect::<Vec<_>>().join(", ")
+        );
+    }
+    match label {
+        "bytes" => "string (bytes)".to_owned(),
+        "" => "unknown".to_owned(),
+        _ => label.to_owned(),
+    }
 }
 
-/// Render a return label for the Returns column: `Result`-returning
-/// functions list their success type; the throwing behavior is stated
-/// once in the header instead of per row.
-fn friendly_ret(label: &str) -> String {
-    friendly_type(label)
+/// Read both current manifests and older ones that omitted optional fields.
+fn text<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or("")
 }
 
-/// Render the export manifest as a standalone HTML page with the same
-/// grouping as the terminal view: one section per Rust module, a table
-/// per section, and the crate's own `///` comments as descriptions.
-fn format_export_html(content: &str, version: Option<&str>) -> String {
-    let v: serde_json::Value = match serde_json::from_str(content) {
-        Ok(v) => v,
-        Err(_) => {
-            return "<html><body><h1>invalid export manifest</h1>\
-<p>Run <code>ntsc cargo install &lt;crate&gt;</code> to regenerate it.</p></body></html>"
-                .to_string();
-        }
-    };
-    let module = v.get("module").and_then(|m| m.as_str()).unwrap_or("?");
-    let import_name = neutron_module_name(module);
-    let funcs = v
-        .get("functions")
-        .and_then(|f| f.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let usable: Vec<&serde_json::Value> = funcs
+fn items<'a>(value: &'a serde_json::Value, key: &str) -> &'a [serde_json::Value] {
+    value[key].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn argument_names(function: &serde_json::Value) -> Vec<String> {
+    items(function, "params")
         .iter()
-        .filter(|f| f.get("status").and_then(|s| s.as_str()).unwrap_or("typed") == "typed")
-        .collect();
-    let unsupported: Vec<&serde_json::Value> = funcs
-        .iter()
-        .filter(|f| {
-            !matches!(
-                f.get("status").and_then(|s| s.as_str()).unwrap_or("typed"),
-                "typed"
-            )
+        .enumerate()
+        .map(|(index, p)| {
+            let name = text(p, "name");
+            if name.is_empty() {
+                format!("arg{}", index + 1)
+            } else {
+                name.to_owned()
+            }
         })
-        // Generic impl blocks and private/internal types are discovery
-        // diagnostics, not callable crate APIs. Keep unsupported public
-        // functions and methods when a Rust signature is available.
-        .filter(|f| f.get("signature").and_then(|s| s.as_str()).is_some())
-        .collect();
+        .collect()
+}
 
+fn call(module: &str, function: &serde_json::Value, arguments: &[String]) -> String {
+    let prefix = if function["async"] == true {
+        "await "
+    } else {
+        ""
+    };
+    format!(
+        "{prefix}@{module}.{}({})",
+        text(function, "name"),
+        arguments.join(", ")
+    )
+}
+
+/// Show an actual synchronous call that needs at most one primitive input.
+/// An argument to the example function lets the reader supply a valid value.
+fn usage(module: &str, functions: &[&serde_json::Value]) -> String {
+    let mut source = format!("use @{module}");
+    let candidate = functions
+        .iter()
+        .copied()
+        .filter(|f| {
+            let params = items(f, "params");
+            f["async"] != true
+                && !text(f, "name").starts_with("__")
+                && (params.is_empty()
+                    || (params.len() == 1
+                        && matches!(
+                            text(&params[0], "type"),
+                            "int" | "string" | "bool" | "float"
+                        )))
+        })
+        .min_by_key(|f| {
+            let name = text(f, "name");
+            (
+                !name.ends_with("_new"),
+                text(f, "path").contains("::"),
+                text(f, "doc").is_empty(),
+                name,
+            )
+        });
+    if let Some(f) = candidate {
+        let params = items(f, "params");
+        let args = if params.is_empty() {
+            vec![]
+        } else {
+            vec!["input".to_owned()]
+        };
+        let decl = params
+            .first()
+            .map(|p| format!("{} input", text(p, "type")))
+            .unwrap_or_default();
+        let (return_type, result) = match text(&f["return"], "type") {
+            "void" => (String::new(), ""),
+            ty @ ("int" | "string" | "bool" | "float") => (format!(" -> {ty}"), "return "),
+            _ => (String::new(), "var value = "),
+        };
+        source.push_str(&format!(
+            "\n\nfun example({decl}){return_type} {{\n    {result}{}\n}}",
+            call(module, f, &args)
+        ));
+    }
+    source
+}
+
+fn function_entry(
+    module: &str,
+    f: &serde_json::Value,
+    alias: Option<&serde_json::Value>,
+) -> String {
+    let names = argument_names(f);
+    let signature = html_escape(&call(module, f, &names));
+    let ret = text(&f["return"], "type");
+    let doc = text(f, "doc").trim();
+    let (intro, rest) = if ["```", "~~~", "#"]
+        .iter()
+        .any(|prefix| doc.starts_with(prefix))
+    {
+        ("", doc)
+    } else {
+        doc.split_once("\n\n").unwrap_or((doc, ""))
+    };
+    let mut entry = format!(
+        "<article id=\"fn-{}\" data-api-entry><h3><code>{signature}</code></h3>{}",
+        html_escape(text(f, "name")),
+        render_markdown(intro)
+    );
+    if !items(f, "generic_args").is_empty() {
+        let path = text(f, "path").replace("::", ".");
+        let prefix = if f["async"] == true { "await " } else { "" };
+        let inferred = format!("{prefix}@{module}.{path}({})", names.join(", "));
+        entry.push_str(&format!(
+            "<p>Infer the Rust type arguments with <code>{}</code>.</p>",
+            html_escape(&inferred)
+        ));
+    }
+    entry.push_str("<dl>");
+    for (arg, name) in items(f, "params").iter().zip(&names) {
+        let ty = friendly_type(text(arg, "type"));
+        entry.push_str(&format!(
+            "<dt><code>{}</code></dt><dd><code>{}</code> {}</dd>",
+            html_escape(name),
+            html_escape(&ty),
+            html_escape(text(arg, "help"))
+        ));
+    }
+    let returns = if ret == "void" {
+        "No value".to_owned()
+    } else {
+        html_escape(&friendly_type(ret))
+    };
+    entry.push_str(&format!("<dt>Returns</dt><dd>{returns}</dd></dl>"));
+    if ret.starts_with("result[") {
+        entry.push_str("<p class=note>A Rust error raises a Neutron exception. Use <code>try</code> and <code>catch</code> to handle it.</p>");
+    }
+    if let Some(alias) = alias {
+        entry.push_str(&format!(
+            "<details><summary>Call asynchronously</summary><pre><code>{}</code></pre></details>",
+            html_escape(&call(module, alias, &names))
+        ));
+    }
+    if !rest.is_empty() {
+        entry.push_str(&format!(
+            "<details><summary>Full Rust documentation</summary>{}</details>",
+            render_markdown(doc)
+        ));
+    }
+    entry.push_str("</article>");
+    entry
+}
+
+fn format_export_html(v: &serde_json::Value, version: Option<&str>) -> String {
+    use std::collections::BTreeMap;
+    let module = text(v, "module");
+    let import_name = neutron_module_name(module);
+    let (usable, unavailable): (Vec<_>, Vec<_>) = items(v, "functions")
+        .iter()
+        .partition(|f| matches!(text(f, "status"), "" | "typed"));
+    let named: BTreeMap<_, _> = usable.iter().map(|&f| (text(f, "name"), f)).collect();
+    let mut groups = BTreeMap::<&str, Vec<_>>::new();
+    let mut aliases = BTreeMap::new();
+    for &f in &usable {
+        let name = text(f, "name");
+        if f["async"] == true
+            && let Some(base) = name.strip_suffix("_async")
+            && named.get(base).is_some_and(|base| base["async"] != true)
+            && text(f, "doc").strip_prefix("Offloaded asynchronous variant of ") == Some(base)
+        {
+            aliases.insert(base, f);
+            continue;
+        }
+        let group = text(f, "path")
+            .rsplit_once("::")
+            .map_or("", |(parent, _)| parent);
+        groups.entry(group).or_default().push(f);
+    }
+
+    // A receiver type is actionable when the reader can find a way to obtain one.
+    let mut producers = BTreeMap::new();
+    for &f in &usable {
+        if f["async"] == true || f["return"]["origin"].is_string() {
+            continue;
+        }
+        let ret = text(&f["return"], "type");
+        let ret = ret
+            .strip_prefix("result[")
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(ret);
+        if let Some(ty) = ret
+            .strip_prefix("object[")
+            .and_then(|s| s.strip_suffix(']'))
+            && !items(f, "params").iter().any(|p| text(p, "type") == ret)
+        {
+            let name = text(f, "name");
+            let rank = (!name.ends_with("_new"), items(f, "params").len(), name);
+            let best = producers.entry(ty).or_insert(rank);
+            if rank < *best {
+                *best = rank;
+            }
+        }
+    }
     let mut sections = String::new();
     let mut navigation = String::new();
-    let mut grouped: std::collections::BTreeMap<String, Vec<&serde_json::Value>> =
-        std::collections::BTreeMap::new();
-    for f in &usable {
-        let group = if f.get("async").and_then(|a| a.as_bool()).unwrap_or(false) {
-            "Async functions"
+    for (index, (group, entries)) in groups.iter().enumerate() {
+        let producer = producers.get(group);
+        let group = if group.is_empty() {
+            "Crate functions".into()
         } else {
-            "Functions"
+            html_escape(group)
         };
-        grouped.entry(group.to_string()).or_default().push(f);
-    }
-    for (section_index, (group, entries)) in grouped.into_iter().enumerate() {
-        let section_id = format!("functions-{section_index}");
-        navigation.push_str(&format!(
-            "<a href=\"#{section_id}\">{}</a>",
-            html_escape(&group)
-        ));
+        navigation.push_str(&format!("<a href=\"#functions-{index}\">{group}</a>"));
         sections.push_str(&format!(
-            "\n<section id=\"{section_id}\" data-api-section>\n<h2>{}</h2>\n<table>\n<thead><tr><th>Neutron call</th><th>Returns</th><th>Description</th></tr></thead>\n<tbody>\n",
-            html_escape(&group)
+            "<section data-api-section id=\"functions-{index}\"><h2>{group}</h2>"
         ));
+        if let Some((_, _, name)) = producer {
+            let name = html_escape(name);
+            sections.push_str(&format!("<p>Get a <code>{group}</code> with <a href=\"#fn-{name}\"><code>{name}</code></a>.</p>"));
+        }
         for f in entries {
-            let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("?");
-            let is_async = f.get("async").and_then(|a| a.as_bool()).unwrap_or(false);
-            let params = f
-                .get("params")
-                .and_then(|p| p.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .enumerate()
-                        .map(|(i, p)| {
-                            let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("string");
-                            let param_name = p.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                            let param_name = if param_name.is_empty() {
-                                format!("a{i}")
-                            } else {
-                                param_name.to_string()
-                            };
-                            format!("{}: {}", param_name, friendly_type(ty))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            let ret_ty = f
-                .get("return")
-                .and_then(|r| r.get("type"))
-                .and_then(|t| t.as_str())
-                .unwrap_or("string");
-            let doc = f.get("doc").and_then(|d| d.as_str()).unwrap_or("");
-            let call = if is_async {
-                format!("await @{import_name}.{name}({params})")
-            } else {
-                format!("@{import_name}.{name}({params})")
-            };
-            let error_note = if ret_ty.starts_with("result[") {
-                "<small class=\"throws\">throws on Rust error</small>"
-            } else {
-                ""
-            };
-            sections.push_str(&format!(
-                "<tr data-api-entry>\n<td><code>{}</code></td>\n<td><code>{}</code>{}</td>\n<td class=\"doc\">{}</td>\n</tr>\n",
-                html_escape(&call),
-                html_escape(&friendly_ret(ret_ty)),
-                error_note,
-                render_markdown(doc)
+            sections.push_str(&function_entry(
+                &import_name,
+                f,
+                aliases.get(text(f, "name")).copied(),
             ));
         }
-        sections.push_str("</tbody>\n</table>\n</section>\n");
+        sections.push_str("</section>");
     }
-    if let Some(callbacks) = v.get("callbacks").and_then(|c| c.as_array())
-        && !callbacks.is_empty()
-    {
+
+    if !items(v, "callbacks").is_empty() {
         navigation.push_str("<a href=\"#callbacks\">Callbacks</a>");
-        sections.push_str("\n<section id=\"callbacks\" data-api-section>\n<h2>Callbacks</h2>\n<p>This crate can invoke the listed callback methods. Register the generated callback type at the crate entry point; methods receive these Neutron values and run asynchronously.</p>\n");
-        for callback in callbacks {
-            let trait_name = callback
-                .get("trait")
-                .and_then(|t| t.as_str())
-                .unwrap_or("callback");
+        sections.push_str("<section data-api-section id=callbacks><h2>Callbacks</h2><p>When Rust invokes a callback, its generated poll functions let Neutron read the event.</p>");
+        for callback in items(v, "callbacks") {
             sections.push_str(&format!(
-                "<h3><code>{}</code></h3>\n<ul>\n",
-                html_escape(trait_name)
+                "<article data-api-entry><h3>{}</h3>",
+                html_escape(text(callback, "trait"))
             ));
-            if let Some(methods) = callback.get("methods").and_then(|m| m.as_array()) {
-                for method in methods {
-                    let method_name = method
-                        .get("name")
-                        .and_then(|n| n.as_str())
-                        .unwrap_or("method");
-                    let params = method
-                        .get("params")
-                        .and_then(|p| p.as_array())
-                        .map(|params| {
-                            params
-                                .iter()
-                                .enumerate()
-                                .map(|(i, ty)| {
-                                    let ty = ty.as_str().unwrap_or("object");
-                                    format!("a{i}: {}", friendly_type(ty))
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        })
-                        .unwrap_or_default();
-                    sections.push_str(&format!(
-                        "<li data-api-entry><code>{}({})</code></li>\n",
-                        html_escape(method_name),
-                        params
-                    ));
-                }
+            for method in items(callback, "methods") {
+                let params = items(method, "params")
+                    .iter()
+                    .map(|p| friendly_type(p.as_str().unwrap_or("?")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                sections.push_str(&format!(
+                    "<p><code>{}({})</code></p>",
+                    html_escape(text(method, "name")),
+                    html_escape(&params)
+                ));
             }
-            sections.push_str("</ul>\n");
+            sections.push_str("</article>");
         }
-        sections.push_str("</section>\n");
+        sections.push_str("</section>");
     }
-    let unsupported_html = if unsupported.is_empty() {
-        String::new()
-    } else {
-        let mut by_reason: std::collections::BTreeMap<&str, usize> =
-            std::collections::BTreeMap::new();
-        for function in &unsupported {
-            *by_reason
-                .entry(
-                    function
-                        .get("reason")
-                        .and_then(|r| r.as_str())
-                        .unwrap_or("unsupported"),
-                )
-                .or_default() += 1;
+    if !unavailable.is_empty() {
+        navigation.push_str("<a href=\"#not-exposed\">APIs without a generated call</a>");
+        sections.push_str(&format!("<section data-api-section id=not-exposed><h2>APIs without a generated call</h2><p>For public items enabled in this build, choose concrete Rust arguments at the call site. Use a scoped expression for borrowed values or custom macro syntax.</p><pre><code>@{}!(result_type, r\"dep::path(...)\", inputs...)</code></pre><details data-unavailable><summary>See {} entries and their reasons</summary>", html_escape(&import_name), unavailable.len()));
+        for f in unavailable {
+            let path = f["path"].as_str().unwrap_or(text(f, "name"));
+            sections.push_str(&format!(
+                "<article data-api-entry><h3><code>{}</code></h3><p>{} {}</p>",
+                html_escape(path),
+                html_escape(text(f, "status")),
+                html_escape(text(f, "reason"))
+            ));
+            if let Some(sig) = f["signature"].as_str() {
+                sections.push_str(&format!("<pre><code>{}</code></pre>", html_escape(sig)));
+            }
+            sections.push_str("</article>");
         }
-        let summary = by_reason
-            .iter()
-            .map(|(reason, count)| {
-                format!(
-                    "<li><strong>{}</strong>: {}</li>\n",
-                    count,
-                    html_escape(reason)
-                )
-            })
-            .collect::<String>();
-        let items = unsupported
-            .iter()
-            .take(80)
-            .map(|f| {
-                let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("?");
-                let status = f
-                    .get("status")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("unsupported");
-                let reason = f.get("reason").and_then(|r| r.as_str()).unwrap_or("");
-                let detail = if reason.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", html_escape(reason))
-                };
-                let signature = f
-                    .get("signature")
-                    .and_then(|s| s.as_str())
-                    .map(|s| format!("<br><code>{}</code>", html_escape(s)))
-                    .unwrap_or_default();
-                format!(
-                    "<li data-api-entry><code>@{}.{}()</code> <em>({})</em>{}{}</li>",
-                    html_escape(&import_name),
-                    html_escape(name),
-                    html_escape(status),
-                    detail,
-                    signature
-                )
-            })
-            .collect::<String>();
-        let remainder = unsupported.len().saturating_sub(80);
-        navigation.push_str("<a href=\"#not-exposed\">Not exposed</a>");
-        format!(
-            "\n<section id=\"not-exposed\" data-api-section><h2>Not exposed</h2><p>{} public Rust API item(s) use signatures the generic bridge cannot represent yet. This is a capability report, not a list of missing Serenity-specific bindings.</p><ul>{}</ul><details><summary>First {} unsupported items</summary><ul>{}</ul>{}</details></section>\n",
-            unsupported.len(),
-            summary,
-            unsupported.len().min(80),
-            items,
-            if remainder == 0 {
-                String::new()
-            } else {
-                format!(
-                    "<p>{} more items omitted; inspect the export JSON for the complete report.</p>",
-                    remainder
-                )
-            },
-        )
-    };
-    let version_html = version
-        .map(|v| format!(" <span class=\"version\">{}</span>", html_escape(v)))
+        sections.push_str("</details></section>");
+    }
+    if usable.is_empty() {
+        sections.insert_str(0, "<p>This build has no pregenerated function bridges.</p>");
+    }
+    let title = html_escape(module);
+    let version = version
+        .map(|v| format!("<span class=version>v{}</span>", html_escape(v)))
         .unwrap_or_default();
+    let description = html_escape(text(v, "description"));
+    let usage = html_escape(&usage(&import_name, &usable));
+    let css = include_str!("doc.css");
+    let script = include_str!("doc.js");
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{module} - Neutron crate doc</title>\n<style>\
-:root {{ color-scheme: light dark; }}\
-body {{ font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 80rem; padding: 0 1.5rem; line-height: 1.5; }}\
-h1 {{ margin-bottom: 0; }} .version {{ color: gray; font-weight: normal; font-size: .7em; }}\
-.toolbar {{ position: sticky; top: 0; z-index: 1; display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; padding: .7rem 0; background: Canvas; }}\
-.toolbar input {{ min-width: min(32rem, 80vw); padding: .45rem .6rem; border: 1px solid #8888; border-radius: 4px; background: Canvas; color: CanvasText; }}\
-nav {{ display: flex; gap: .8rem; flex-wrap: wrap; }}\
-nav a {{ color: LinkText; }}\
-section {{ margin-top: 2.5rem; scroll-margin-top: 5rem; }}\
-h2 {{ border-bottom: 1px solid #8883; padding-bottom: .3rem; }}\
-table {{ border-collapse: collapse; width: 100%; table-layout: fixed; }}\
-th, td {{ text-align: left; padding: .5rem .7rem; border-bottom: 1px solid #8884; vertical-align: top; overflow-wrap: anywhere; }}\
-th:first-child, td:first-child {{ width: 40%; }}\
-th:nth-child(2), td:nth-child(2) {{ width: 14%; }}\
-td.doc p {{ margin: .2em 0; }}\
-td.doc pre.code {{ white-space: pre-wrap; padding: .6rem; border-radius: 5px; background: #1b2b34; overflow-x: auto; }}\
-td.doc ul {{ margin: .2em 0; padding-left: 1.2em; }}\
-code {{ background: #8882; padding: 0 .3em; border-radius: 3px; }}\
-.rust-reference {{ color: #666; font-size: .95em; }}\
-.throws {{ display: block; color: #b45309; font-size: .85em; margin-top: .25rem; }}\
-.empty-filter {{ display: none; color: gray; }}\
-</style>\n</head>\n<body>\n<h1>{module}{version_html}</h1>\n<p>Import this dependency with <code>use @{import_name}</code>. Calls use <code>@{import_name}.function(...)</code>; async entries must be called with <code>await</code>. Rust <code>Result</code> errors are raised by the bridge, so the return column shows the success value.</p>\n<div class=\"toolbar\"><label for=\"api-filter\">Filter API</label><input id=\"api-filter\" type=\"search\" placeholder=\"function, parameter, or description\" autocomplete=\"off\"><nav>{navigation}</nav><span id=\"empty-filter\" class=\"empty-filter\">No matching entries</span></div>\n{sections}\n{unsupported_html}\n<script>\nconst filter = document.getElementById('api-filter');\nconst empty = document.getElementById('empty-filter');\nfilter.addEventListener('input', () => {{\n  const query = filter.value.trim().toLowerCase();\n  let visible = 0;\n  for (const row of document.querySelectorAll('[data-api-entry]')) {{\n    const matches = !query || row.textContent.toLowerCase().includes(query);\n    row.hidden = !matches;\n    if (matches) visible++;\n  }}\n  empty.style.display = query && visible === 0 ? 'inline' : 'none';\n}});\n</script>\n</body>\n</html>\n",
-        module = html_escape(module),
-        import_name = html_escape(&import_name),
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} · Neutron crate reference</title><style>{css}</style></head>
+<body><header><div>Neutron <span>/ Rust crate reference</span></div></header>
+<div class="layout"><aside><label for="api-filter">Filter API</label><input id="api-filter" type="search" placeholder="Name, type, or description"><nav>{navigation}</nav></aside>
+<main><h1>{title} {version}</h1><p class="description">{description}</p><h2>Use in Neutron</h2><pre class="usage"><code>{usage}</code></pre>
+<p id="search-status" role="status"></p>{sections}</main></div><script>{script}</script></body></html>"#
     )
 }
 
@@ -651,38 +625,23 @@ fn html_escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Render a Rust doc comment (CommonMark) to HTML. Fenced examples from a Rust
-/// crate are intentionally omitted: they are not valid Neutron programs.
+/// Render upstream comments as text and Markdown. Only explicit web links
+/// navigate away from the local reference.
 fn render_markdown(text: &str) -> String {
-    if text.is_empty() {
-        return String::new();
-    }
-    let text = text
-        .replace(
-            "Call `.into_owned()` if you need a `String`",
-            "The bridge returns an owned Neutron string",
-        )
-        .replace(
-            "Call `.into_owned()` if you need a `Vec` or `String`",
-            "The bridge returns an owned Neutron value",
-        );
-    let parser = pulldown_cmark::Parser::new(&text);
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    let mut web_link = false;
+    let events = pulldown_cmark::Parser::new(text).filter_map(|event| match event {
+        Event::Html(raw) | Event::InlineHtml(raw) => Some(Event::Text(raw)),
+        Event::Start(Tag::Image { .. }) | Event::End(TagEnd::Image) => None,
+        Event::Start(Tag::Link { ref dest_url, .. }) => {
+            web_link = dest_url.starts_with("https://") || dest_url.starts_with("http://");
+            web_link.then_some(event)
+        }
+        Event::End(TagEnd::Link) => web_link.then_some(event),
+        _ => Some(event),
+    });
     let mut html = String::new();
-    pulldown_cmark::html::push_html(&mut html, parser);
-    strip_code_blocks(html)
-}
-
-fn strip_code_blocks(mut html: String) -> String {
-    while let Some(start) = html.find("<pre><code") {
-        let Some(end_rel) = html[start..].find("</code></pre>") else {
-            break;
-        };
-        let end = start + end_rel + "</code></pre>".len();
-        html.replace_range(
-            start..end,
-            "<p class=\"rust-reference\"><em>Rust reference example omitted; use the Neutron call shown above.</em></p>",
-        );
-    }
+    pulldown_cmark::html::push_html(&mut html, events);
     html
 }
 
@@ -793,7 +752,7 @@ mod tests {
         assert_eq!(neutron_module_name("mewsic-tui"), "mewsic_tui");
 
         let html = format_export_html(
-            r#"{"module":"mewsic-tui","functions":[{"name":"ping","status":"typed","params":[],"return":{"type":"bool"}}]}"#,
+            &serde_json::from_str(r#"{"module":"mewsic-tui","functions":[{"name":"ping","status":"typed","params":[],"return":{"type":"bool"}}]}"#).unwrap(),
             None,
         );
         assert!(html.contains("use @mewsic_tui"));
@@ -803,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn export_html_uses_neutron_calls_and_omits_rust_examples() {
+    fn export_html_separates_calls_from_upstream_rust_examples() {
         let manifest = r#"{
             "module":"foo",
             "functions":[
@@ -823,8 +782,9 @@ mod tests {
                     "params":[{"name":"builder","tier":1,"type":"object[nested::Thing]"}],
                     "return":{"tier":1,"type":"result[string]"},
                     "async":true,
-                    "doc":"Offloaded asynchronous variant"
+                    "doc":"Offloaded asynchronous variant of Thing_build"
                 },
+                {"name":"Thing_new","path":"nested::Thing::new","params":[],"return":{"type":"object[nested::Thing]"}},
                 {"name":"InternalGeneric","path":"internal::InternalGeneric","status":"unsupported","reason":"generic impl blocks are not monomorphized"},
                 {"name":"decode_raw","path":"decode_raw","status":"unsupported","reason":"public signature is outside the typed bridge ABI","signature":"fn decode_raw(data: &str) -> Cow<str>"}
             ],
@@ -833,17 +793,22 @@ mod tests {
             "enums":[]
         }"#;
 
-        let html = format_export_html(manifest, Some("1.0.0"));
+        let html = format_export_html(&serde_json::from_str(manifest).unwrap(), Some("1.0.0"));
 
         assert!(html.contains("use @foo"));
-        assert!(html.contains("@foo.Thing_build(builder: object)"));
-        assert!(html.contains("await @foo.Thing_build_async(builder: object)"));
+        assert!(html.contains("@foo.Thing_build(builder)"));
+        assert!(html.contains("await @foo.Thing_build_async(builder)"));
+        assert!(html.contains("<summary>Call asynchronously</summary>"));
+        assert!(!html.contains("<h3><code>await @foo.Thing_build_async"));
+        assert!(html.contains("href=\"#fn-Thing_new\""));
         assert!(!html.contains("nested::Thing::build"));
-        assert!(!html.contains("use foo::Thing"));
+        assert!(html.contains("use foo::Thing"));
+        assert!(html.contains("Full Rust documentation"));
+        assert!(html.contains("nested::Thing"));
         assert!(!html.contains("into_owned"));
         assert!(!html.contains("tier 1"));
-        assert!(html.contains("@foo.decode_raw()"));
-        assert!(!html.contains("InternalGeneric"));
+        assert!(html.contains("decode_raw"));
+        assert!(html.contains("InternalGeneric"));
         assert!(html.lines().count() > 20);
     }
 
@@ -864,9 +829,9 @@ mod tests {
             "enums":[]
         }"#;
 
-        let html = format_export_html(manifest, None);
+        let html = format_export_html(&serde_json::from_str(manifest).unwrap(), None);
 
-        assert!(html.contains("@urlencoding.encode(text: string)"));
+        assert!(html.contains("@urlencoding.encode(text)"));
         assert!(!html.contains("parse("));
         assert!(!html.contains("stringify("));
     }

@@ -90,6 +90,8 @@ pub struct ApiMetadata {
 /// always empty in v3; readers must tolerate their absence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub schema_version: u32,
     pub module: String,
     pub functions: Vec<ExportEntry>,
@@ -115,6 +117,10 @@ pub enum ExportEntry {
 /// Neutron must await it (`_async` offloads and native `async` fns).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportTyped {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub packed_scalar: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generic_args: Vec<usize>,
     pub name: String,
     pub path: String,
     pub status: ApiStatus,
@@ -128,7 +134,7 @@ pub struct ExportTyped {
     pub doc: Option<String>,
 }
 
-/// One tier-1 bridge parameter: its `a{index}` name and manifest
+/// One tier-1 bridge parameter: its source name or positional placeholder and manifest
 /// label (`"string"`, `"array[int]"`, `"object[Widget]"`, ...).
 /// `origin` names the owning dependency crate when the type lives in
 /// another adaptor (`"serenity"` for `object[client::ClientBuilder]`
@@ -136,6 +142,8 @@ pub struct ExportTyped {
 /// glue through the origin, since handles live in one shared space.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportParam {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
     pub name: String,
     pub tier: u32,
     #[serde(rename = "type")]
@@ -218,14 +226,18 @@ mod tests {
     #[test]
     fn manifest_round_trips_hostile_strings() {
         let manifest = ExportManifest {
+            description: None,
             schema_version: API_METADATA_SCHEMA_VERSION,
             module: "demo".into(),
             functions: vec![
                 ExportEntry::Typed(ExportTyped {
+                    packed_scalar: false,
+                    generic_args: Vec::new(),
                     name: "greet".into(),
                     path: "greet".into(),
                     status: ApiStatus::Typed,
                     params: vec![ExportParam {
+                        help: None,
                         name: "a0".into(),
                         tier: 1,
                         ty: "string".into(),

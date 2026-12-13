@@ -271,7 +271,7 @@ pub(crate) fn emit_statement_in_function<'ctx>(
                     init_val.ntsc_type.clone()
                 };
                 let ptr = fn_ctx.alloca(name.lexeme(), &inferred)?;
-                super::adopt_object_assignment(fn_ctx, name.lexeme(), init_expr)?;
+                super::adopt_object_assignment(fn_ctx, name.lexeme(), init_expr, &init_val)?;
 
                 if matches!(&inferred, Ty::View(..)) {
                     // Views are non-owning borrows: store the raw value
@@ -484,7 +484,10 @@ pub(crate) fn emit_statement_in_function<'ctx>(
             }
         }
         Stmt::Unsafe { body } => {
-            emit_statement_in_function(fn_ctx, body)?;
+            fn_ctx.unsafe_depth += 1;
+            let result = emit_statement_in_function(fn_ctx, body);
+            fn_ctx.unsafe_depth -= 1;
+            result?;
         }
         Stmt::Defer { statement, .. } => {
             if let Some(scope) = fn_ctx.defer_scopes.last_mut() {

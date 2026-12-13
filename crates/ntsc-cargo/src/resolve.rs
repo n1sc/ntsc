@@ -111,7 +111,14 @@ pub fn resolve_and_fetch(
     manifest.write(manifest_path)?;
 
     for dep in &resolution.deps {
-        materialize_dep(cache, project_dir, manifest, dep, &resolution.registry_dir)?;
+        materialize_dep(
+            cache,
+            project_dir,
+            manifest,
+            dep,
+            &resolution.registry_dir,
+            false,
+        )?;
     }
 
     crate::manifest::write_lock(project_dir, &resolution.deps)?;
@@ -131,6 +138,7 @@ pub fn materialize_dep(
     manifest: &Manifest,
     dep: &LockedDep,
     registry_dir: &Path,
+    release: bool,
 ) -> CargoResult<()> {
     let spec = manifest.rust_deps.get(&dep.name);
     let dep_src = match spec.and_then(|spec| spec.path_spec()) {
@@ -148,6 +156,8 @@ pub fn materialize_dep(
             source: &dep_src,
             requested_features: features.as_ref(),
             dependency_spec: spec,
+            release,
+            compiler_discovery: manifest.compiler_discovery,
         },
     )?;
     Ok(())
@@ -172,14 +182,9 @@ pub fn resolve_cached(
             registry_dir: cargo_registry_src(),
         });
     }
-    let mut owned = manifest.clone();
-    resolve_and_fetch(
-        cache,
-        project_dir,
-        &mut owned,
-        &project_dir.join("neutron.toml"),
-    )?;
-    resolve(cache, project_dir, &owned)
+    let resolution = resolve(cache, project_dir, manifest)?;
+    crate::manifest::write_lock(project_dir, &resolution.deps)?;
+    Ok(resolution)
 }
 
 /// The canonicalized local directory of a `{ path = ... }` dependency,
@@ -463,7 +468,7 @@ fn read_cargo_lock(path: &Path, manifest: &Manifest) -> CargoResult<Vec<LockedDe
 }
 
 /// Where the host cargo extracts registry sources (`~/.cargo/registry/src`).
-fn cargo_registry_src() -> PathBuf {
+pub(crate) fn cargo_registry_src() -> PathBuf {
     if let Some(home) = std::env::var_os("CARGO_HOME") {
         return PathBuf::from(home).join("registry").join("src");
     }

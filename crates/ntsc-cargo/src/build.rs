@@ -7,12 +7,14 @@
 //! existing `link_binary` path, so the linker consumes it exactly like the
 //! runtime archive.
 
+use std::collections::HashSet;
 use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::cache::CacheRoot;
 use crate::metadata::API_METADATA_SCHEMA_VERSION;
 use crate::{CargoError, CargoResult};
+use ntsc_ast::rust::RustExpression;
 
 /// Compile every adaptor under `<project>/.ntsc/` and return the
 /// static archives to link, one per adaptor crate.
@@ -36,6 +38,16 @@ pub fn build_adaptors_with_native_links(
     project_dir: &Path,
     release: bool,
 ) -> CargoResult<AdaptorArtifacts> {
+    build_with_expressions(cache, project_dir, release, &[])
+}
+
+/// Build one Cargo graph containing the requested expressions and the generated adaptors.
+pub fn build_with_expressions(
+    cache: &CacheRoot,
+    project_dir: &Path,
+    release: bool,
+    expressions: &[RustExpression],
+) -> CargoResult<AdaptorArtifacts> {
     let deps_dir = crate::cache::project_deps_dir(project_dir);
     if !deps_dir.is_dir() {
         return Ok(AdaptorArtifacts::default());
@@ -52,8 +64,8 @@ pub fn build_adaptors_with_native_links(
         .collect();
     entries.sort();
 
-    if entries.len() > 1 {
-        return build_adaptor_bundle(cache, &deps_dir, &entries, release);
+    if entries.len() > 1 || !expressions.is_empty() {
+        return build_adaptor_bundle(cache, &deps_dir, &entries, release, expressions, None);
     }
 
     for adaptor in entries {
@@ -66,7 +78,13 @@ pub fn build_adaptors_with_native_links(
 
         let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
         let manifest_text = std::fs::read_to_string(adaptor.join("Cargo.toml")).unwrap_or_default();
-        let features = adaptor_cache_features(&manifest_text, &name);
+        let mut features = adaptor_cache_features(&manifest_text, &name);
+        // A nightly-expanded adaptor and a source-scanned adaptor may expose
+        // different symbols for the same crate version and Cargo features.
+        if let Ok(stamp) = std::fs::read_to_string(adaptor.join(".emit-stamp")) {
+            features.push(stamp);
+        }
+        features.push(compiler_identity()?);
         let features_hash = stable_cache_key(&name, &version, &target, profile, &features);
         let out_dir = cache
             .build_dir()
@@ -88,7 +106,7 @@ pub fn build_adaptors_with_native_links(
             let _ = std::fs::remove_file(&archive);
         }
 
-        run_cargo_build(&adaptor, &out_dir, release)?;
+        run_cargo_build(&adaptor, &out_dir, release, false, None)?;
         if !archive.is_file() {
             return Err(crate::CargoError(format!(
                 "cargo built `{name}` but no archive appeared at {}",
@@ -105,6 +123,31 @@ pub fn build_adaptors_with_native_links(
     })
 }
 
+/// Compile the current manifest's adaptors with only the program's ABI entry points.
+pub fn build_program_adaptors(
+    cache: &CacheRoot,
+    project_dir: &Path,
+    release: bool,
+    expressions: &[RustExpression],
+    manifest: &crate::manifest::Manifest,
+    symbols: &HashSet<String>,
+) -> CargoResult<AdaptorArtifacts> {
+    let deps_dir = crate::cache::project_deps_dir(project_dir);
+    let adaptors: Vec<_> = manifest
+        .rust_deps
+        .keys()
+        .map(|name| deps_dir.join(name))
+        .collect();
+    build_adaptor_bundle(
+        cache,
+        &deps_dir,
+        &adaptors,
+        release,
+        expressions,
+        Some(symbols),
+    )
+}
+
 // Rust layouts and trait objects are only interchangeable within the same
 // Cargo graph. Separate staticlibs can enable different transitive features
 // on a shared dependency even when its version and public type tag agree.
@@ -113,9 +156,23 @@ fn build_adaptor_bundle(
     deps_dir: &Path,
     adaptors: &[PathBuf],
     release: bool,
+    expressions: &[RustExpression],
+    symbols: Option<&HashSet<String>>,
 ) -> CargoResult<AdaptorArtifacts> {
-    let bundle = deps_dir.join(".bundle");
-    std::fs::create_dir_all(bundle.join("src"))?;
+    for expression in expressions {
+        if !adaptors
+            .iter()
+            .filter_map(|dir| dir.file_name()?.to_str())
+            .any(|name| name.replace('-', "_") == expression.dependency.replace('-', "_"))
+        {
+            return Err(CargoError(format!(
+                "Rust expression requires a [rust-deps] entry for {}",
+                expression.dependency
+            )));
+        }
+    }
+    let mut scoped_sources = Vec::new();
+    let mut program = String::new();
     let mut dependencies = toml::Table::new();
     let mut patches = toml::Table::new();
     let mut source = String::from("#![deny(unsafe_code)]\n");
@@ -143,10 +200,34 @@ fn build_adaptor_bundle(
                 merge_bundle_dependency(&mut patches, key, value)?;
             }
         }
-        source.push_str(&format!(
-            "#[path = \"../../{name}/src/lib.rs\"]\nmod ntsc_bridge_{};\n",
-            name.replace('-', "_")
-        ));
+        let module = format!("ntsc_bridge_{}", name.replace('-', "_"));
+        let extra = crate::rust_expression::render(expressions, name, &mut program)?;
+        if extra.is_empty() && symbols.is_none() {
+            source.push_str(&format!(
+                "#[path = \"../../{name}/src/lib.rs\"] mod {module};\n"
+            ));
+        } else {
+            let lib = std::fs::read_to_string(adaptor.join("src/lib.rs"))?;
+            let mut expanded = match symbols {
+                Some(symbols) => crate::adaptor::selected_bridges(&lib, symbols),
+                None => lib,
+            };
+            expanded.push_str(&extra);
+            if !expressions.is_empty() {
+                inputs.push(format!("{module}\n{expanded}"));
+            }
+            scoped_sources.push((format!("{module}.rs"), expanded));
+            source.push_str(&format!("#[path = \"{module}.rs\"] mod {module};\n"));
+            let normalized = name.replace('-', "_");
+            if expressions.iter().any(|e| {
+                e.dependency.replace('-', "_") == normalized
+                    && e.output == ntsc_ast::rust::RustType::Session
+            }) {
+                source.push_str(&format!(
+                    "pub(crate) use {module}::__NtscExchange as Exchange_{normalized};\n"
+                ));
+            }
+        }
     }
     // Every directly adapted package must also satisfy transitive edges from
     // crates.io; otherwise Cargo still creates distinct copies of its types.
@@ -165,7 +246,7 @@ fn build_adaptor_bundle(
             );
         }
     }
-    let manifest = toml::Table::from_iter([
+    let mut manifest = toml::Table::from_iter([
         (
             "package".into(),
             toml::Value::Table(toml::Table::from_iter([
@@ -194,27 +275,60 @@ fn build_adaptor_bundle(
             )])),
         ),
     ]);
-    let manifest_text =
-        toml::to_string(&manifest).map_err(|error| CargoError(error.to_string()))?;
-    write_bundle_file(&bundle.join("Cargo.toml"), &manifest_text)?;
-    write_bundle_file(&bundle.join("src/lib.rs"), &source)?;
-    inputs.push(manifest_text);
-    let compiler = std::process::Command::new("rustc").arg("-vV").output()?;
-    if !compiler.status.success() {
-        return Err(CargoError(
-            "rustc -vV failed while identifying the adaptor compiler".into(),
-        ));
-    }
-    inputs.push(String::from_utf8_lossy(&compiler.stdout).into_owned());
     let profile = if release { "release" } else { "debug" };
     let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
-    let key = stable_cache_key("bundle", "1", &target, profile, &inputs);
+    // Cargo fingerprints changed edges. Keep the final output private to
+    // the project so a concurrent build cannot replace a pending link.
+    let graph = [
+        deps_dir.canonicalize()?.to_string_lossy().into_owned(),
+        compiler_identity()?,
+    ];
+    let key = stable_cache_key("bundle", "1", &target, profile, &graph);
+    // Reuse the Cargo build of the dependency graph on edits to Neutron source.
+    // Each specialization gets its own final archive so concurrent links cannot
+    // pick up a different program's function bodies.
+    let name = if expressions.is_empty() {
+        "bundle".to_string()
+    } else {
+        inputs.push(program.clone());
+        scoped_sources.push(("program.rs".into(), program));
+        // The scoped program can call dependency APIs and the exchange API.
+        // Its modules cannot name the private adaptors or their ownership glue.
+        scoped_sources.push((
+            "bridges.rs".into(),
+            std::mem::replace(
+                &mut source,
+                "#![deny(unsafe_code)]\nmod bridges;\nmod program;\n".into(),
+            ),
+        ));
+        let digest = stable_cache_key("expressions", &key, &target, profile, &inputs);
+        format!("bundle-{digest}")
+    };
     let out_dir = cache
         .build_dir()
         .join("bundle")
-        .join(format!("{target}-{key}"));
-    run_cargo_build(&bundle, &out_dir, release)?;
-    let archive = out_dir.join(profile).join(staticlib_name("bundle"));
+        .join(format!("{target}-{key}-{name}"));
+    manifest
+        .get_mut("package")
+        .and_then(toml::Value::as_table_mut)
+        .ok_or_else(|| CargoError("missing adaptor bundle package".into()))?
+        .insert("name".into(), format!("ntsc-adaptor-{name}").into());
+    let manifest_text = toml::to_string(&manifest).map_err(|e| CargoError(e.to_string()))?;
+    let bundle = deps_dir.join(format!(".{name}"));
+    std::fs::create_dir_all(bundle.join("src"))?;
+    write_bundle_file(&bundle.join("Cargo.toml"), &manifest_text)?;
+    write_bundle_file(&bundle.join("src/lib.rs"), &source)?;
+    for (file, contents) in scoped_sources {
+        write_bundle_file(&bundle.join("src").join(file), &contents)?;
+    }
+    let native_link_args = run_cargo_build(
+        &bundle,
+        &out_dir,
+        release,
+        !expressions.is_empty(),
+        Some(cache),
+    )?;
+    let archive = out_dir.join(profile).join(staticlib_name(&name));
     if !archive.is_file() {
         return Err(CargoError(format!(
             "cargo built the adaptor bundle but {} is missing",
@@ -222,8 +336,6 @@ fn build_adaptor_bundle(
         )));
     }
     crate::cache::touch_last_use(&out_dir)?;
-    let mut native_link_args = Vec::new();
-    collect_native_link_args(&out_dir, profile, &mut native_link_args);
     Ok(AdaptorArtifacts {
         archives: vec![archive],
         native_link_args,
@@ -237,8 +349,16 @@ fn write_bundle_file(path: &Path, content: &str) -> CargoResult<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    std::fs::write(path, content)?;
-    Ok(())
+    // A second compiler may build the same specialization concurrently.
+    // Publish complete files so its Cargo process cannot read a partial module.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), nonce));
+    let result = std::fs::write(&temp, content).and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result.map_err(Into::into)
 }
 
 fn merge_bundle_dependency(
@@ -325,19 +445,48 @@ fn collect_native_link_args(out_dir: &Path, profile: &str, args: &mut Vec<String
             if let Some(path) = line.strip_prefix("cargo:rustc-link-search=native=") {
                 args.push(format!("-L{path}"));
             } else if let Some(lib) = line.strip_prefix("cargo:rustc-link-lib=") {
-                let mut parts = lib.splitn(2, '=');
-                let kind = parts.next().unwrap_or_default();
-                let name = parts.next().unwrap_or(kind);
-                if parts.next().is_some() {
-                    continue;
-                }
-                if kind == "static" {
-                    args.push(format!("-l:lib{name}.a"));
-                } else {
-                    args.push(format!("-l{name}"));
-                }
+                push_native_library(args, lib);
             }
         }
+    }
+}
+
+// A shared build directory also contains outputs of unrelated Cargo graphs.
+// Only this invocation's build-script messages belong on the link line.
+fn active_native_links(stdout: &[u8]) -> CargoResult<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct Message {
+        reason: String,
+        #[serde(default)]
+        linked_paths: Vec<String>,
+        #[serde(default)]
+        linked_libs: Vec<String>,
+    }
+
+    let mut args = Vec::new();
+    for message in serde_json::Deserializer::from_slice(stdout).into_iter::<Message>() {
+        let message =
+            message.map_err(|e| CargoError(format!("reading Cargo build output: {e}")))?;
+        if message.reason != "build-script-executed" {
+            continue;
+        }
+        for path in message.linked_paths {
+            if let Some(path) = path.strip_prefix("native=") {
+                args.push(format!("-L{path}"));
+            }
+        }
+        for lib in message.linked_libs {
+            push_native_library(&mut args, &lib);
+        }
+    }
+    Ok(args)
+}
+
+fn push_native_library(args: &mut Vec<String>, lib: &str) {
+    match lib.split_once('=') {
+        Some(("static", name)) => args.push(format!("-l:lib{name}.a")),
+        Some((_, name)) => args.push(format!("-l{name}")),
+        None => args.push(format!("-l{lib}")),
     }
 }
 
@@ -389,6 +538,16 @@ fn stable_cache_key(
     format!("{hash:016x}")
 }
 
+fn compiler_identity() -> CargoResult<String> {
+    let compiler = std::process::Command::new("rustc").arg("-vV").output()?;
+    if !compiler.status.success() {
+        return Err(CargoError(
+            "rustc -vV failed while identifying the adaptor compiler".into(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&compiler.stdout).into_owned())
+}
+
 /// The dependency features that participate in an adaptor build, read
 /// back from its generated `Cargo.toml`: the dependency's own
 /// `features` list plus a `tokio` marker when async bridges pulled the
@@ -437,6 +596,7 @@ fn adaptor_needs_rebuild(adaptor: &Path, name: &str, archive: &Path) -> bool {
         .and_then(|metadata| metadata.modified())
         .unwrap_or(std::time::UNIX_EPOCH);
     [
+        adaptor.join(".emit-stamp"),
         adaptor.join("src").join("lib.rs"),
         adaptor.join("Cargo.toml"),
         adaptor.join(format!("{name}.export.json")),
@@ -484,7 +644,13 @@ fn read_adaptor_version(adaptor_dir: &Path) -> CargoResult<String> {
 /// each dependency finishes); on a pipe or in CI every line is streamed
 /// verbatim so logs stay complete. The output is always buffered: on failure
 /// the full log is returned in the error.
-fn run_cargo_build(adaptor_dir: &Path, out_dir: &Path, release: bool) -> CargoResult<()> {
+fn run_cargo_build(
+    adaptor_dir: &Path,
+    out_dir: &Path,
+    release: bool,
+    scoped: bool,
+    shared: Option<&CacheRoot>,
+) -> CargoResult<Vec<String>> {
     let name = adaptor_dir
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -495,7 +661,7 @@ fn run_cargo_build(adaptor_dir: &Path, out_dir: &Path, release: bool) -> CargoRe
         && std::env::var("TERM")
             .map(|term| term != "dumb")
             .unwrap_or(true);
-    let run = |offline: bool| -> CargoResult<(bool, String)> {
+    let run = |offline: bool| -> CargoResult<(bool, String, Vec<String>)> {
         let mut command = std::process::Command::new("cargo");
         command
             .arg("build")
@@ -507,9 +673,20 @@ fn run_cargo_build(adaptor_dir: &Path, out_dir: &Path, release: bool) -> CargoRe
             // third-party code: cargo caps lints for registry dependencies,
             // but path dependencies do not get that treatment, so cap them
             // here to keep the build output quiet. Errors still surface.
-            .env("RUSTFLAGS", "--cap-lints allow -C debuginfo=0")
+            .env(
+                "RUSTFLAGS",
+                if scoped {
+                    "-A warnings -C debuginfo=0"
+                } else {
+                    "--cap-lints allow -C debuginfo=0"
+                },
+            )
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        crate::build_output::configure_cargo(&mut command, shared)?;
+        if shared.is_some() {
+            command.arg("--message-format=json-render-diagnostics");
+        }
         if offline {
             command.arg("--offline");
         }
@@ -522,16 +699,19 @@ fn run_cargo_build(adaptor_dir: &Path, out_dir: &Path, release: bool) -> CargoRe
         // Pump stderr: buffer every line for the failure report, and render
         // cargo's per-crate progress either as a live in-place bar (TTY) or
         // as plain streamed lines (pipe / CI).
-        let stderr = child.stderr.take().expect("piped stderr");
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| CargoError("missing Cargo stderr".into()))?;
         let label = name.clone();
-        let pump = std::thread::spawn(move || {
+        let pump = std::thread::spawn(move || -> std::io::Result<String> {
             let reader = std::io::BufReader::new(stderr);
             let mut buffered = String::new();
             let mut compiled = 0usize;
             let mut drawn = false;
             use std::io::BufRead as _;
             for line in reader.lines() {
-                let line = line.unwrap_or_default();
+                let line = line?;
                 buffered.push_str(&line);
                 buffered.push('\n');
                 if let Some(krate) = compiling_crate(&line) {
@@ -551,13 +731,20 @@ fn run_cargo_build(adaptor_dir: &Path, out_dir: &Path, release: bool) -> CargoRe
             if drawn {
                 finish_progress(&label, compiled);
             }
-            buffered
+            Ok(buffered)
         });
         let output = child
             .wait_with_output()
             .map_err(|e| crate::CargoError(format!("failed to run cargo: {e}")))?;
-        let stderr_log = pump.join().unwrap_or_default();
-        Ok((output.status.success(), stderr_log))
+        let stderr_log = pump
+            .join()
+            .map_err(|_| CargoError("Cargo stderr reader failed".into()))??;
+        let args = if shared.is_some() && output.status.success() {
+            active_native_links(&output.stdout)?
+        } else {
+            Vec::new()
+        };
+        Ok((output.status.success(), stderr_log, args))
     };
 
     eprintln!("   Compiling adaptor {name}");
@@ -565,10 +752,15 @@ fn run_cargo_build(adaptor_dir: &Path, out_dir: &Path, release: bool) -> CargoRe
     // Try online first so a newer patch release can still be picked up;
     // fall back to offline when the registry is unreachable (sandboxed
     // CI, no network) and every crate is already in cargo's local cache.
-    let (success, stderr) = match run(false) {
-        Ok((true, _)) => return Ok(()),
-        Ok((false, _)) => run(true)?,
-        Err(_) => run(true)?,
+    let (success, stderr, args) = match run(false)? {
+        (false, stderr, _)
+            if stderr.contains("failed to download")
+                || stderr.contains("failed to get")
+                || stderr.contains("unable to update") =>
+        {
+            run(true)?
+        }
+        result => result,
     };
     if !success {
         return Err(crate::CargoError(format!(
@@ -576,7 +768,7 @@ fn run_cargo_build(adaptor_dir: &Path, out_dir: &Path, release: bool) -> CargoRe
             adaptor_dir.display()
         )));
     }
-    Ok(())
+    Ok(args)
 }
 
 /// Cargo prints `   Compiling <crate> v<version>` for each build unit. Return
@@ -780,6 +972,20 @@ mod tests {
         assert!(adaptor_needs_rebuild(&dir, "foo", &archive));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_build_uses_only_active_native_links() {
+        let output = br#"
+            {"reason":"compiler-artifact","linked_libs":["unrelated"]}
+            {"reason":"build-script-executed","linked_paths":["native=/tmp/native"],"linked_libs":["static=codec","dylib=m"]}
+            {"reason":"build-finished","success":true}
+        "#;
+        assert_eq!(
+            active_native_links(output).unwrap(),
+            ["-L/tmp/native", "-l:libcodec.a", "-lm"]
+        );
+        assert!(active_native_links(b"invalid").is_err());
     }
 
     #[test]

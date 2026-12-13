@@ -123,6 +123,13 @@ pub(crate) enum RawToken {
     // ── Raw string literals r"..." and r'...' ────────────────────
     #[regex(r#"r"([^"\\]|\\.)*""#)]
     RawStringLiteral,
+    #[regex(r##"r#+""##, |lex| {
+        let end = format!("\"{}", "#".repeat(lex.slice().len() - 2));
+        let len = lex.remainder().find(&end)? + end.len();
+        lex.bump(len);
+        Some(())
+    })]
+    HashRawStringLiteral,
     #[regex(r#"r'([^'\\]|\\.)*'"#)]
     RawSingleQuoteStringLiteral,
 

@@ -222,12 +222,50 @@ const EOF_TOKEN: Token = Token {
     },
 };
 
+/// A directly named path rooted at an explicitly imported Rust dependency.
+fn rust_path(expr: &Expr) -> Option<(&Expr, String)> {
+    let mut segments = Vec::new();
+    let mut root = expr;
+    while let Expr::Member { object, property } = root {
+        segments.push(property.lexeme());
+        root = object;
+    }
+    if segments.is_empty()
+        || !matches!(root, Expr::Variable { name } if name.lexeme().starts_with('@'))
+    {
+        return None;
+    }
+    segments.reverse();
+    Some((root, segments.join("::")))
+}
+
+fn rust_boundary(ty: &TypeAnnotation) -> Option<&'static str> {
+    match ty {
+        TypeAnnotation::Int => Some("int"),
+        TypeAnnotation::Float => Some("float"),
+        TypeAnnotation::Bool => Some("bool"),
+        TypeAnnotation::String => Some("string"),
+        TypeAnnotation::Array(Some(element)) if **element == TypeAnnotation::Int => Some("bytes"),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct RustInvocation {
+    generics: String,
+    delimiters: Option<(char, char)>,
+    separators: Vec<char>,
+    tokens: Option<String>,
+}
+
 // ── Parser ──────────────────────────────────────────────────────────────
 
 pub struct Parser<'src> {
     tokens: &'src [Token],
     position: usize,
     errors: Vec<ParseError>,
+    pending_rust_results: Vec<Span>,
+    rust_return_type: Option<&'static str>,
 }
 
 impl<'src> Parser<'src> {
@@ -236,6 +274,8 @@ impl<'src> Parser<'src> {
             tokens,
             position: 0,
             errors: Vec::new(),
+            pending_rust_results: Vec::new(),
+            rust_return_type: None,
         }
     }
 
@@ -276,6 +316,10 @@ impl<'src> Parser<'src> {
             }
         }
 
+        parser.errors.extend(parser.pending_rust_results.into_iter().map(|span| ParseError {
+            span,
+            message: "use a typed binding or specify the Rust call result with `as int`, `as string`, or another boundary type".into(),
+        }));
         (ntsc_ast::stmt::Program { statements }, parser.errors)
     }
 
@@ -664,7 +708,7 @@ impl<'src> Parser<'src> {
 
         let name = self.expect_ident("expected variable name")?;
         let initializer = if self.consume(&TokenKind::Equal).is_some() {
-            Some(self.parse_expression()?)
+            Some(self.parse_boundary_expression(type_annotation.as_ref().and_then(rust_boundary))?)
         } else {
             None
         };
@@ -813,7 +857,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_expression_statement(&mut self) -> Result<Stmt, ParseError> {
-        let expression = self.parse_expression()?;
+        let expression = self.parse_boundary_expression(Some("void"))?;
         self.consume_terminator();
         Ok(Stmt::Expression { expression })
     }
@@ -841,7 +885,7 @@ impl<'src> Parser<'src> {
         let (params, return_type) = self.parse_function_signature()?;
         self.parse_where_bounds(&mut generic_params)?;
         self.skip_newlines();
-        let body = self.parse_function_body()?;
+        let body = self.with_return_type(return_type.as_ref(), Self::parse_function_body)?;
         Ok(Stmt::Function {
             name,
             generic_params,
@@ -1202,7 +1246,7 @@ impl<'src> Parser<'src> {
             // otherwise the method is abstract and only its signature ends
             // with a terminator.
             let body = if self.check(&TokenKind::LeftBrace) {
-                self.parse_function_body()?
+                self.with_return_type(return_type.as_ref(), Self::parse_function_body)?
             } else {
                 self.consume_terminator();
                 Vec::new()
@@ -1253,7 +1297,7 @@ impl<'src> Parser<'src> {
         let name = self.expect_ident("expected function name")?;
         let (params, return_type) = self.parse_function_signature()?;
         self.skip_newlines();
-        let body = self.parse_function_body()?;
+        let body = self.with_return_type(return_type.as_ref(), Self::parse_function_body)?;
         Ok(Stmt::AsyncFunction {
             name,
             params,
@@ -1282,15 +1326,21 @@ impl<'src> Parser<'src> {
         } else {
             None
         };
-        self.expect(TokenKind::LeftBrace, "expected '{' after 'async'")?;
-        let mut body = Vec::new();
-        self.skip_newlines();
-        while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
-            body.push(self.parse_statement()?);
-            self.skip_newlines();
+        if !self.check(&TokenKind::LeftBrace) {
+            return Err(ParseError {
+                message: "expected '{' after 'async'".into(),
+                span: self.peek().span,
+            });
         }
-        let close = self.expect(TokenKind::RightBrace, "expected '}'")?;
-        let span = async_tok_span.to(close.span);
+        let Stmt::Block {
+            statements: body,
+            close_span,
+            ..
+        } = self.with_return_type(return_type.as_ref(), Self::parse_block)?
+        else {
+            unreachable!()
+        };
+        let span = async_tok_span.to(close_span);
         Ok(Expr::AsyncBlock {
             body,
             return_type,
@@ -1582,12 +1632,12 @@ impl<'src> Parser<'src> {
         } else if self.check(&TokenKind::Arrow) {
             self.advance();
             self.skip_newlines();
-            let expr = self.parse_expression()?;
+            let expr = self.parse_boundary_expression(self.rust_return_type)?;
             self.consume_terminator();
             Ok(vec![Stmt::Return { value: Some(expr) }])
         } else {
             self.skip_newlines();
-            let expr = self.parse_expression()?;
+            let expr = self.parse_boundary_expression(self.rust_return_type)?;
             self.consume_terminator();
             Ok(vec![Stmt::Return { value: Some(expr) }])
         }
@@ -1972,14 +2022,12 @@ impl<'src> Parser<'src> {
 
         if self.check(&TokenKind::LeftBrace) {
             // `go { ... }` — spawn a goroutine running the inline block.
-            self.advance();
-            let mut body = Vec::new();
-            self.skip_newlines();
-            while !self.check(&TokenKind::RightBrace) && !self.is_at_end() {
-                body.push(self.parse_statement()?);
-                self.skip_newlines();
-            }
-            self.expect(TokenKind::RightBrace, "expected '}' after go block")?;
+            let Stmt::Block {
+                statements: body, ..
+            } = self.with_return_type(None, Self::parse_block)?
+            else {
+                unreachable!()
+            };
             return Ok(Stmt::Go {
                 call: Expr::Literal {
                     value: LiteralValue::Nil,
@@ -2004,7 +2052,7 @@ impl<'src> Parser<'src> {
         let value = if self.check(&TokenKind::Newline) || self.check(&TokenKind::Semicolon) {
             None
         } else {
-            Some(self.parse_expression()?)
+            Some(self.parse_boundary_expression(self.rust_return_type)?)
         };
         self.consume_terminator();
         Ok(Stmt::Return { value })
@@ -2278,6 +2326,36 @@ impl<'src> Parser<'src> {
     }
 
     // ── Expressions (Pratt) ─────────────────────────────────────────
+
+    fn parse_boundary_expression(&mut self, boundary: Option<&str>) -> Result<Expr, ParseError> {
+        let mut value = self.parse_expression()?;
+        let mut expr = &mut value;
+        while let Expr::Grouping { expression, .. } = expr {
+            expr = expression;
+        }
+        if let Some(result) = boundary
+            && let Expr::Call { callee, .. } = expr
+            && let Expr::Member { property, .. } = callee.as_mut()
+            && property.lexeme() == "!infer/call"
+        {
+            self.pending_rust_results
+                .retain(|span| *span != property.span);
+            property.kind = TokenKind::Identifier(format!("!{result}/call"));
+        }
+        Ok(value)
+    }
+
+    fn with_return_type<T>(
+        &mut self,
+        ty: Option<&ReturnType>,
+        parse: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        let boundary = ty.and_then(|r| rust_boundary(&r.ty));
+        let previous = std::mem::replace(&mut self.rust_return_type, boundary);
+        let result = parse(self);
+        self.rust_return_type = previous;
+        result
+    }
 
     fn parse_expression(&mut self) -> Result<Expr, ParseError> {
         self.parse_precedence(Precedence::Assignment)
@@ -2559,8 +2637,60 @@ impl<'src> Parser<'src> {
                 let name = self.expect_ident("expected crate name after `@`")?;
                 let span = at_span.to(name.span);
                 let lex = format!("@{}", name.lexeme());
-                Ok(Expr::Variable {
+                let object = Expr::Variable {
                     name: Token::new(TokenKind::Identifier(lex), span),
+                };
+                if self.consume(&TokenKind::Bang).is_none() {
+                    return Ok(object);
+                }
+                let paren = self.expect(TokenKind::LeftParen, "expected '(' after crate '!'")?;
+                self.skip_newlines();
+                let result = self.parse_member_name()?;
+                if ntsc_ast::rust::RustType::parse(result.lexeme()).is_none() {
+                    return Err(ParseError {
+                        message: "expected Rust result type int, float, bool, string, bytes, void or session".into(),
+                        span: result.span,
+                    });
+                }
+                self.expect(TokenKind::Comma, "expected ',' before Rust expression")?;
+                self.skip_newlines();
+                let source = self.parse_expression()?;
+                if !matches!(
+                    source,
+                    Expr::Literal {
+                        value: LiteralValue::String(_),
+                        ..
+                    }
+                ) {
+                    return Err(ParseError {
+                        message: "expected a literal containing the Rust expression".into(),
+                        span: source.span(),
+                    });
+                }
+                let mut arguments = vec![source];
+                let mut marker = format!("!{}", result.lexeme());
+                self.skip_newlines();
+                while self.consume(&TokenKind::Comma).is_some() {
+                    self.skip_newlines();
+                    if self.check(&TokenKind::RightParen) {
+                        break;
+                    }
+                    if self.peek().lexeme() == "take" && self.peek_at(1) == &TokenKind::Colon {
+                        self.advance();
+                        self.advance();
+                        marker.push_str(&format!("/take{}", arguments.len() - 1));
+                    }
+                    arguments.push(self.parse_expression()?);
+                    self.skip_newlines();
+                }
+                self.expect(TokenKind::RightParen, "expected ')' after Rust expression")?;
+                Ok(Expr::Call {
+                    callee: Box::new(Expr::Member {
+                        object: Box::new(object),
+                        property: Token::new(TokenKind::Identifier(marker), result.span),
+                    }),
+                    paren: paren.span,
+                    arguments,
                 })
             }
             TokenKind::LeftBracket => self.parse_array_literal(),
@@ -2574,6 +2704,224 @@ impl<'src> Parser<'src> {
                 span: self.peek().span,
             }),
         }
+    }
+
+    fn rust_generic_start(&self) -> bool {
+        self.check(&TokenKind::Colon)
+            && self.peek_at(1) == &TokenKind::Colon
+            && self.peek_at(2) == &TokenKind::Less
+    }
+
+    fn parse_direct_rust_call(&mut self, member: Expr) -> Result<Expr, ParseError> {
+        let is_macro = self.consume(&TokenKind::Bang).is_some();
+        let mut generics = String::new();
+        if !is_macro {
+            self.advance();
+            self.advance();
+            self.advance();
+            generics.push_str("::<");
+            let mut angles = 1usize;
+            let mut groups = 0usize;
+            let mut last_end = self.peek().span.start;
+            while angles != 0 {
+                if self.is_at_end() {
+                    return Err(ParseError {
+                        message: "unterminated Rust generic arguments".into(),
+                        span: member.span(),
+                    });
+                }
+                let token = self.advance();
+                match token.kind {
+                    TokenKind::LeftBrace | TokenKind::LeftParen | TokenKind::LeftBracket => {
+                        groups += 1
+                    }
+                    TokenKind::RightBrace | TokenKind::RightParen | TokenKind::RightBracket => {
+                        groups = groups.checked_sub(1).ok_or_else(|| ParseError {
+                            message: "unbalanced Rust generic arguments".into(),
+                            span: token.span,
+                        })?;
+                    }
+                    TokenKind::Less if groups == 0 => angles += 1,
+                    TokenKind::Greater if groups == 0 => angles -= 1,
+                    TokenKind::GreaterGreater if groups == 0 => {
+                        angles = angles.checked_sub(2).ok_or_else(|| ParseError {
+                            message: "unexpected '>>' in Rust generic arguments".into(),
+                            span: token.span,
+                        })?;
+                    }
+                    _ => {}
+                }
+                if token.span.start > last_end {
+                    generics.push(' ');
+                }
+                last_end = token.span.end;
+                match &token.kind {
+                    TokenKind::StringLiteral(value) => generics.push_str(&format!("{value:?}")),
+                    TokenKind::Identifier(text) | TokenKind::NumberLiteral(text) => {
+                        generics.push_str(text)
+                    }
+                    TokenKind::Newline => generics.push(' '),
+                    kind => generics.push_str(token_debug_name(kind)),
+                }
+            }
+        }
+        let (open, close, delimiters) = match &self.peek().kind {
+            TokenKind::LeftBracket if is_macro => (
+                TokenKind::LeftBracket,
+                TokenKind::RightBracket,
+                Some(('[', ']')),
+            ),
+            TokenKind::LeftBrace if is_macro => (
+                TokenKind::LeftBrace,
+                TokenKind::RightBrace,
+                Some(('{', '}')),
+            ),
+            _ => (
+                TokenKind::LeftParen,
+                TokenKind::RightParen,
+                is_macro.then_some(('(', ')')),
+            ),
+        };
+        let paren = self.expect(open, "expected Rust call arguments")?;
+        let mut separators = Vec::new();
+        let mut args = Vec::new();
+        self.skip_newlines();
+        let tokens =
+            if is_macro && self.check_ident("tokens") && self.peek_at(1) == &TokenKind::Colon {
+                self.advance();
+                self.advance();
+                self.skip_newlines();
+                let token = self.peek().clone();
+                let TokenKind::StringLiteral(source) = token.kind else {
+                    return Err(ParseError {
+                        span: token.span,
+                        message: "expected a Rust token string after `tokens:`".into(),
+                    });
+                };
+                self.advance();
+                self.skip_newlines();
+                if !self.check(&close) {
+                    self.expect(TokenKind::Comma, "expected ',' before macro input values")?;
+                    self.skip_newlines();
+                }
+                Some(source)
+            } else {
+                None
+            };
+        while !self.check(&close) {
+            args.push(self.parse_expression()?);
+            self.skip_newlines();
+            if self.consume(&TokenKind::Comma).is_some() {
+                separators.push(',');
+            } else if is_macro && tokens.is_none() && self.consume(&TokenKind::Semicolon).is_some()
+            {
+                separators.push(';');
+            } else {
+                break;
+            }
+            self.skip_newlines();
+        }
+        self.expect(close, "expected closing Rust argument delimiter")?;
+        self.finish_direct_rust_call(
+            member,
+            RustInvocation {
+                generics,
+                delimiters,
+                separators,
+                tokens,
+            },
+            paren.span,
+            args,
+        )
+    }
+
+    fn finish_direct_rust_call(
+        &mut self,
+        member: Expr,
+        invocation: RustInvocation,
+        paren: Span,
+        args: Vec<Expr>,
+    ) -> Result<Expr, ParseError> {
+        let (root, path) = rust_path(&member).unwrap();
+        let (result, result_span) = if self.consume(&TokenKind::As).is_some() {
+            let token = self.parse_member_name()?;
+            if !matches!(ntsc_ast::rust::RustType::parse(token.lexeme()), Some(ty) if ty != ntsc_ast::rust::RustType::Session)
+            {
+                return Err(ParseError {
+                    message: "expected int, float, bool, string, bytes or void after Rust call"
+                        .into(),
+                    span: token.span,
+                });
+            }
+            (token.lexeme().to_owned(), token.span)
+        } else {
+            self.pending_rust_results.push(paren);
+            ("infer".into(), paren)
+        };
+        let mut inputs = Vec::new();
+        let mut rust_args = Vec::new();
+        for arg in args {
+            // Macros frequently match literal tokens (format strings in particular).
+            // Non-literal arguments are evaluated once on the Neutron side.
+            if invocation.tokens.is_none()
+                && invocation.delimiters.is_some()
+                && let Expr::Literal { value, .. } = &arg
+            {
+                let literal = match value {
+                    LiteralValue::String(v) => Some(format!("{v:?}")),
+                    LiteralValue::Number(v) => Some(v.clone()),
+                    LiteralValue::Bool(v) => Some(v.to_string()),
+                    LiteralValue::Nil => None,
+                };
+                if let Some(literal) = literal {
+                    rust_args.push(literal);
+                    continue;
+                }
+            }
+            rust_args.push(format!("arg{}", inputs.len()));
+            inputs.push(arg);
+        }
+        let source = if let Some((open, close)) = invocation.delimiters {
+            let tokens = invocation
+                .tokens
+                .map(|source| format!("{source}\n"))
+                .unwrap_or_else(|| {
+                    let mut tokens = String::new();
+                    for (i, arg) in rust_args.iter().enumerate() {
+                        tokens.push_str(arg);
+                        if let Some(separator) = invocation.separators.get(i) {
+                            tokens.push(*separator);
+                            tokens.push(' ');
+                        }
+                    }
+                    tokens
+                });
+            format!("dep::{path}!{open}{tokens}{close}")
+        } else {
+            format!(
+                "dep::{path}{}({})",
+                invocation.generics,
+                rust_args.join(", ")
+            )
+        };
+        inputs.insert(
+            0,
+            Expr::Literal {
+                value: LiteralValue::String(source),
+                span: member.span(),
+            },
+        );
+        Ok(Expr::Call {
+            callee: Box::new(Expr::Member {
+                object: Box::new(root.clone()),
+                property: Token::new(
+                    TokenKind::Identifier(format!("!{result}/call")),
+                    result_span,
+                ),
+            }),
+            paren,
+            arguments: inputs,
+        })
     }
 
     fn parse_string_with_interpolation(&mut self) -> Result<Expr, ParseError> {
@@ -2778,7 +3126,7 @@ impl<'src> Parser<'src> {
         let fun_token = self.advance();
         let (params, return_type) = self.parse_function_signature()?;
         self.skip_newlines();
-        let body = self.parse_function_body()?;
+        let body = self.with_return_type(return_type.as_ref(), Self::parse_function_body)?;
         Ok(Expr::Lambda {
             params,
             return_type,
@@ -2933,10 +3281,16 @@ impl<'src> Parser<'src> {
                     });
                 }
                 let property = self.parse_member_name()?;
-                Ok(Expr::Member {
+                let member = Expr::Member {
                     object: Box::new(left),
                     property,
-                })
+                };
+                if (self.check(&TokenKind::Bang) || self.rust_generic_start())
+                    && rust_path(&member).is_some()
+                {
+                    return self.parse_direct_rust_call(member);
+                }
+                Ok(member)
             }
             TokenKind::QuestionDot => {
                 self.advance();
@@ -2971,6 +3325,14 @@ impl<'src> Parser<'src> {
                 }
                 self.skip_newlines();
                 self.expect(TokenKind::RightParen, "expected ')'")?;
+                if self.check(&TokenKind::As) && rust_path(&left).is_some() {
+                    return self.finish_direct_rust_call(
+                        left,
+                        RustInvocation::default(),
+                        paren.span,
+                        arguments,
+                    );
+                }
                 Ok(Expr::Call {
                     callee: Box::new(left),
                     paren: paren.span,
@@ -3092,6 +3454,47 @@ mod tests {
     fn parse_source(source: &str) -> Result<ntsc_ast::stmt::Program, Vec<ParseError>> {
         let tokens = ntsc_lexer::tokenize(source);
         parse(&tokens)
+    }
+
+    #[test]
+    fn macro_token_templates_preserve_delimiters_and_bind_inputs_once() {
+        for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+            let source = format!(
+                r#"var int n = @api.keyed!{open}tokens: r"arg0 => arg0 // keep", value(){close}"#
+            );
+            let program = parse_source(&source).unwrap();
+            let Stmt::Var {
+                initializer: Some(Expr::Call { arguments, .. }),
+                ..
+            } = &program.statements[0]
+            else {
+                panic!("expected a direct Rust call")
+            };
+            assert_eq!(arguments.len(), 2);
+            assert!(
+                matches!(&arguments[0], Expr::Literal { value: LiteralValue::String(value), .. }
+                if *value == format!("dep::keyed!{open}arg0 => arg0 // keep\n{close}"))
+            );
+            assert!(matches!(&arguments[1], Expr::Call { .. }));
+        }
+        assert!(parse_source(r#"var int n = @api.keyed!{tokens: "static_tokens"}"#).is_ok());
+        for (source, message) in [
+            (
+                "var int n = @api.keyed!(tokens: 5)",
+                "expected a Rust token string",
+            ),
+            (
+                r#"var int n = @api.keyed!(tokens: "arg0" value())"#,
+                "expected ','",
+            ),
+        ] {
+            assert!(
+                parse_source(source)
+                    .unwrap_err()
+                    .iter()
+                    .any(|e| e.message.contains(message))
+            );
+        }
     }
 
     #[test]

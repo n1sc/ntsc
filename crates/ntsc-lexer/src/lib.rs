@@ -160,6 +160,13 @@ impl<'src> Lexer<'src> {
                 let content = &slice[2..slice.len() - 1];
                 Token::new(TokenKind::StringLiteral(content.to_string()), span)
             }
+            RawToken::HashRawStringLiteral => {
+                let open = slice.find('"').expect("matched raw string delimiter");
+                Token::new(
+                    TokenKind::StringLiteral(slice[open + 1..slice.len() - open].into()),
+                    span,
+                )
+            }
             RawToken::RawSingleQuoteStringLiteral => {
                 let content = &slice[2..slice.len() - 1];
                 Token::new(TokenKind::StringLiteral(content.to_string()), span)

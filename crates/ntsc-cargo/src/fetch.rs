@@ -36,7 +36,7 @@ pub fn fetch_source(
 }
 
 /// Find `<name>-<version>` under cargo's `registry/src/<host>/` layers.
-fn locate_crate_source(
+pub(crate) fn locate_crate_source(
     name: &str,
     version: &str,
     cargo_registry_dir: &Path,

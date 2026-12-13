@@ -809,6 +809,7 @@ dependencies = [
 name = "ntsc-cargo"
 version = "0.1.0"
 dependencies = [
+ "ntsc-ast",
  "proc-macro2",
  "pulldown-cmark",
  "serde",
