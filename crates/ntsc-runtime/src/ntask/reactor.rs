@@ -232,16 +232,19 @@ pub(crate) fn detach_fd(io: i64) {
 
 /// Mark shutdown and wake the reactor so it exits promptly.
 pub(crate) fn shutdown() {
-    SHUTDOWN.store(true, Ordering::Relaxed);
-    wake_write();
+    // Order this check with reactor startup so either we wake the reactor
+    // or its first shutdown check sees the stop flag before polling.
+    SHUTDOWN.store(true, Ordering::SeqCst);
+    if REACTOR_STARTED.load(Ordering::SeqCst) {
+        wake_write();
+    }
 }
 
 pub(crate) fn reset() {
     REACTOR_STARTED.store(false, Ordering::SeqCst);
-    FD_INTERESTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clear();
+    if let Some(interests) = LazyLock::get(&FD_INTERESTS) {
+        interests.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
     INTERESTS_DIRTY.store(true, Ordering::Release);
 }
 
@@ -263,7 +266,7 @@ fn reactor_loop() {
     let mut fds: PollBuf = Vec::new();
     let mut index_of_core: Vec<i64> = Vec::new();
     loop {
-        if SHUTDOWN.load(Ordering::Relaxed) {
+        if SHUTDOWN.load(Ordering::SeqCst) {
             break;
         }
         // Fire due timers and compute the wait timeout to the next one.
@@ -489,5 +492,29 @@ fn wake_ready_ios(ios: Vec<i64>) {
     drop(g);
     if woken > 0 {
         scheduler::wake_workers(woken);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_keeps_unused_resources_lazy() -> std::io::Result<()> {
+        // Run alone in a fresh process since other tests start workers.
+        const CHILD: &str = "NTSC_TEST_IDLE_SHUTDOWN";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .env(CHILD, "1")
+                .arg("shutdown_keeps_unused_resources_lazy")
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        crate::ntsc_runtime_shutdown(0);
+        assert!(LazyLock::get(&WAKE).is_none());
+        assert!(LazyLock::get(&FD_INTERESTS).is_none());
+        assert!(LazyLock::get(&core::TASKS).is_none());
+        Ok(())
     }
 }

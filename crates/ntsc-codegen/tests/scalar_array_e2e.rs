@@ -68,6 +68,54 @@ fn run_with_optimization(
 }
 
 #[test]
+fn scalar_copy_preserves_the_range_counter_and_partial_writes() {
+    let source = r#"use arrays
+fun copy_slots(int start, int end) {
+    var array[int] src = [10, 20, 30, 40]
+    var array[int] dst = arrays.fill(0, 3)
+    var int i = start
+    try {
+        while (i < end) {
+            dst[i] = src[i]
+            i = i + 1
+        }
+    } catch (err) {
+        say(err)
+    }
+    say("" + i + "/" + dst[0] + "/" + dst[1] + "/" + dst[2])
+}
+fun main() {
+    copy_slots(1, 3)
+    copy_slots(3, 1)
+    copy_slots(0, 4)
+    copy_slots(-1, 2)
+    var array[int] too_large = arrays.fill(0, 1048577)
+    var array[int] single = [1]
+    var int i = 0
+    try {
+        while (i < 1) {
+            single[i] = too_large[i]
+            i = i + 1
+        }
+    } catch (err) {
+        say(err)
+    }
+    say("" + single[0])
+}
+"#;
+    let expected = "3/0/20/30\n3/0/0/0\narray index out of bounds\n3/10/20/30\narray index out of bounds\n-1/0/0/0\narray index out of bounds\n1";
+    assert_eq!(run("scalar_copy", source), expected);
+    assert_eq!(
+        run_with_optimization(
+            "scalar_copy_opt",
+            source,
+            inkwell::OptimizationLevel::Aggressive
+        ),
+        expected
+    );
+}
+
+#[test]
 fn metadata_queries_preserve_scalar_types_bounds_and_resizing() {
     let source = r#"use arrays as buffers
 

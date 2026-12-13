@@ -331,6 +331,9 @@ fn link_unix(
     for arg in native_link_args {
         command.arg(arg);
     }
+    // Keep user-supplied libraries even when their only effect is a constructor.
+    #[cfg(target_os = "linux")]
+    command.arg("-Wl,--push-state,--as-needed");
     command
         .arg("-lm")
         // Strip the produced binary: the runtime archive carries the full
@@ -349,6 +352,8 @@ fn link_unix(
     if !cfg!(target_os = "macos") {
         command.arg("-lpthread").arg("-ldl");
     }
+    #[cfg(target_os = "linux")]
+    command.arg("-Wl,--pop-state");
     run_linker(&mut command)
 }
 

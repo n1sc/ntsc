@@ -1593,6 +1593,9 @@ pub(crate) fn join_blocking(gid: i64) -> i64 {
 /// grace period so shutdown cannot hang on a wedged worker. Finished
 /// threads are joined normally; only the stuck remainder is abandoned.
 fn join_with_grace(workers: Vec<std::thread::JoinHandle<()>>) {
+    if workers.is_empty() {
+        return;
+    }
     let mut pending = workers;
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(shutdown_grace_ms());
@@ -1675,12 +1678,16 @@ pub(crate) fn shutdown() {
         cleanup: Option<(core::CleanupFn, i64)>,
     }
     let mut g = core::GLOBAL.lock().unwrap_or_else(|p| p.into_inner());
-    let pending: Vec<Abandoned> = core::TASKS.drain(|gr| Abandoned {
-        handle: gr.handle,
-        exception: gr.pending_exception,
-        result: if gr.done { gr.result } else { NULL },
-        cleanup: gr.cleanup,
-    });
+    let pending = LazyLock::get(&core::TASKS)
+        .map(|tasks| {
+            tasks.drain(|gr| Abandoned {
+                handle: gr.handle,
+                exception: gr.pending_exception,
+                result: if gr.done { gr.result } else { NULL },
+                cleanup: gr.cleanup,
+            })
+        })
+        .unwrap_or_default();
     core::clear_ready(&mut g);
     g.timers.clear();
     let abandoned_ops: Vec<i64> = g
