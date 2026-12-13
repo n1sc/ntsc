@@ -131,6 +131,16 @@ fn tool_identity(path: &Path) -> io::Result<String> {
     file_digest(path)
 }
 
+fn runtime_identity(path: &Path) -> io::Result<String> {
+    // A fresh Cargo build on macOS can replace the archive link without
+    // changing the runtime. Only its contents should invalidate the link.
+    if cfg!(target_os = "macos") {
+        file_digest(path)
+    } else {
+        tool_identity(path)
+    }
+}
+
 fn field(hash: &mut Context, value: &[u8]) {
     hash.update(&value.len().to_le_bytes());
     hash.update(value);
@@ -413,7 +423,7 @@ impl BuildCache {
         {
             field(&mut key, path.as_os_str().as_encoded_bytes());
             let identity = if path == runtime {
-                tool_identity(path)?
+                runtime_identity(path)?
             } else {
                 file_digest(path)?
             };
@@ -559,6 +569,23 @@ fn prune(module: &Module<'_>, machine: &TargetMachine, passes: &str) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn identical_runtime_replacement_keeps_the_link_fresh() {
+        let dir = std::env::temp_dir().join(format!("ntsc_archive_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("runtime.a");
+        let replacement = dir.join("new.a");
+        fs::write(&archive, b"abc").unwrap();
+        let initial = runtime_identity(&archive).unwrap();
+        fs::copy(&archive, &replacement).unwrap();
+        fs::rename(&replacement, &archive).unwrap();
+        assert_eq!(initial, runtime_identity(&archive).unwrap());
+        fs::write(&archive, b"xyz").unwrap();
+        assert_ne!(initial, runtime_identity(&archive).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn tool_replacement_invalidates_cache_even_with_same_size_and_mtime() {
