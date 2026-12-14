@@ -19,65 +19,65 @@
   <text x="868" y="126" class="header" text-anchor="middle">Rust</text>
   <rect x="24" y="144" width="912" height="1" fill="#e4e6f0" rx="0" />
   <text x="30" y="172" class="" text-anchor="start">N-Queens · 15</text>
-  <text x="332" y="172" class="number neutron" text-anchor="middle">1,717.48</text>
+  <text x="332" y="172" class="number neutron" text-anchor="middle">1,050.98</text>
   <rect x="410" y="150" width="112" height="32" fill="#d9f7ed" rx="8" />
-  <text x="466" y="172" class="number best" text-anchor="middle">1,459.44</text>
-  <text x="600" y="172" class="number" text-anchor="middle">1,731.66</text>
-  <text x="734" y="172" class="number" text-anchor="middle">1,738.64</text>
-  <text x="868" y="172" class="number" text-anchor="middle">1,694.83</text>
+  <text x="466" y="172" class="number best" text-anchor="middle">893.71</text>
+  <text x="600" y="172" class="number" text-anchor="middle">1,059.11</text>
+  <text x="734" y="172" class="number" text-anchor="middle">1,120.62</text>
+  <text x="868" y="172" class="number" text-anchor="middle">1,059.64</text>
   <rect x="24" y="188" width="912" height="1" fill="#e4e6f0" rx="0" />
   <text x="30" y="216" class="" text-anchor="start">Mandelbrot · 1,024</text>
-  <text x="332" y="216" class="number neutron" text-anchor="middle">248.25</text>
-  <text x="466" y="216" class="number" text-anchor="middle">248.14</text>
+  <text x="332" y="216" class="number neutron" text-anchor="middle">131.88</text>
+  <text x="466" y="216" class="number" text-anchor="middle">131.86</text>
   <rect x="544" y="194" width="112" height="32" fill="#d9f7ed" rx="8" />
-  <text x="600" y="216" class="number best" text-anchor="middle">242.75</text>
-  <text x="734" y="216" class="number" text-anchor="middle">262.60</text>
-  <text x="868" y="216" class="number" text-anchor="middle">246.11</text>
+  <text x="600" y="216" class="number best" text-anchor="middle">130.22</text>
+  <text x="734" y="216" class="number" text-anchor="middle">135.02</text>
+  <text x="868" y="216" class="number" text-anchor="middle">130.59</text>
   <rect x="24" y="232" width="912" height="1" fill="#e4e6f0" rx="0" />
   <text x="30" y="260" class="" text-anchor="start">Matrix product · 192</text>
-  <rect x="276" y="238" width="112" height="32" fill="#d9f7ed" rx="8" />
-  <text x="332" y="260" class="number best" text-anchor="middle">6.24</text>
-  <text x="466" y="260" class="number" text-anchor="middle">6.44</text>
-  <text x="600" y="260" class="number" text-anchor="middle">7.38</text>
-  <text x="734" y="260" class="number" text-anchor="middle">14.57</text>
-  <text x="868" y="260" class="number" text-anchor="middle">8.96</text>
+  <text x="332" y="260" class="number neutron" text-anchor="middle">3.43</text>
+  <rect x="410" y="238" width="112" height="32" fill="#d9f7ed" rx="8" />
+  <text x="466" y="260" class="number best" text-anchor="middle">3.05</text>
+  <text x="600" y="260" class="number" text-anchor="middle">3.24</text>
+  <text x="734" y="260" class="number" text-anchor="middle">9.16</text>
+  <text x="868" y="260" class="number" text-anchor="middle">4.26</text>
   <rect x="24" y="276" width="912" height="1" fill="#e4e6f0" rx="0" />
   <text x="30" y="304" class="" text-anchor="start">Radix sort · 1,000,000</text>
-  <text x="332" y="304" class="number neutron" text-anchor="middle">37.67</text>
-  <text x="466" y="304" class="number" text-anchor="middle">44.69</text>
+  <text x="332" y="304" class="number neutron" text-anchor="middle">19.86</text>
+  <text x="466" y="304" class="number" text-anchor="middle">21.83</text>
   <rect x="544" y="282" width="112" height="32" fill="#d9f7ed" rx="8" />
-  <text x="600" y="304" class="number best" text-anchor="middle">33.46</text>
-  <text x="734" y="304" class="number" text-anchor="middle">40.07</text>
-  <text x="868" y="304" class="number" text-anchor="middle">36.48</text>
+  <text x="600" y="304" class="number best" text-anchor="middle">19.14</text>
+  <text x="734" y="304" class="number" text-anchor="middle">21.49</text>
+  <text x="868" y="304" class="number" text-anchor="middle">19.37</text>
   <rect x="24" y="320" width="912" height="1" fill="#e4e6f0" rx="0" />
   <text x="30" y="348" class="" text-anchor="start">Dijkstra · 60,000</text>
-  <text x="332" y="348" class="number neutron" text-anchor="middle">34.08</text>
-  <text x="466" y="348" class="number" text-anchor="middle">40.59</text>
-  <text x="600" y="348" class="number" text-anchor="middle">33.03</text>
-  <text x="734" y="348" class="number" text-anchor="middle">45.87</text>
-  <rect x="812" y="326" width="112" height="32" fill="#d9f7ed" rx="8" />
-  <text x="868" y="348" class="number best" text-anchor="middle">31.49</text>
+  <text x="332" y="348" class="number neutron" text-anchor="middle">12.96</text>
+  <rect x="410" y="326" width="112" height="32" fill="#d9f7ed" rx="8" />
+  <text x="466" y="348" class="number best" text-anchor="middle">12.10</text>
+  <text x="600" y="348" class="number" text-anchor="middle">12.71</text>
+  <text x="734" y="348" class="number" text-anchor="middle">17.47</text>
+  <text x="868" y="348" class="number" text-anchor="middle">14.49</text>
   <rect x="24" y="364" width="912" height="1" fill="#e4e6f0" rx="0" />
   <text x="30" y="392" class="" text-anchor="start">FFT · 262,144</text>
-  <text x="332" y="392" class="number neutron" text-anchor="middle">22.36</text>
-  <text x="466" y="392" class="number" text-anchor="middle">23.57</text>
+  <text x="332" y="392" class="number neutron" text-anchor="middle">11.18</text>
+  <text x="466" y="392" class="number" text-anchor="middle">11.07</text>
   <rect x="544" y="370" width="112" height="32" fill="#d9f7ed" rx="8" />
-  <text x="600" y="392" class="number best" text-anchor="middle">20.77</text>
-  <text x="734" y="392" class="number" text-anchor="middle">23.29</text>
-  <text x="868" y="392" class="number" text-anchor="middle">21.73</text>
+  <text x="600" y="392" class="number best" text-anchor="middle">10.76</text>
+  <text x="734" y="392" class="number" text-anchor="middle">12.43</text>
+  <text x="868" y="392" class="number" text-anchor="middle">11.05</text>
   <rect x="15" y="412" width="930" height="66" fill="#f3f3fb" rx="10" />
   <text x="30" y="440" class="header" text-anchor="start">Geometric mean</text>
   <text x="30" y="461" class="muted" text-anchor="start">Fastest per workload = 1×</text>
   <text x="332" y="440" class="number neutron" text-anchor="middle">1.08×</text>
-  <rect x="283" y="452" width="78.70" height="6" fill="#7152c7" rx="3" />
-  <text x="466" y="440" class="number" text-anchor="middle">1.13×</text>
-  <rect x="417" y="452" width="82.28" height="6" fill="#9fa8be" rx="3" />
-  <text x="600" y="440" class="number" text-anchor="middle">1.07×</text>
-  <rect x="551" y="452" width="77.79" height="6" fill="#9fa8be" rx="3" />
-  <text x="734" y="440" class="number" text-anchor="middle">1.34×</text>
+  <rect x="283" y="452" width="75.63" height="6" fill="#7152c7" rx="3" />
+  <text x="466" y="440" class="number" text-anchor="middle">1.03×</text>
+  <rect x="417" y="452" width="72.37" height="6" fill="#9fa8be" rx="3" />
+  <text x="600" y="440" class="number" text-anchor="middle">1.05×</text>
+  <rect x="551" y="452" width="73.69" height="6" fill="#9fa8be" rx="3" />
+  <text x="734" y="440" class="number" text-anchor="middle">1.39×</text>
   <rect x="685" y="452" width="98.00" height="6" fill="#9fa8be" rx="3" />
-  <text x="868" y="440" class="number" text-anchor="middle">1.12×</text>
-  <rect x="819" y="452" width="81.37" height="6" fill="#9fa8be" rx="3" />
-  <text x="30" y="504" class="muted" text-anchor="start">Intel Core i3-8130U  ·  Single core  ·  7 samples</text>
-  <text x="930" y="504" class="muted" text-anchor="end">2026-12-13</text>
+  <text x="868" y="440" class="number" text-anchor="middle">1.13×</text>
+  <rect x="819" y="452" width="79.37" height="6" fill="#9fa8be" rx="3" />
+  <text x="30" y="504" class="muted" text-anchor="start">Intel Xeon 6975P-C  ·  Single core  ·  7 samples</text>
+  <text x="930" y="504" class="muted" text-anchor="end">2026-12-14</text>
 </svg>

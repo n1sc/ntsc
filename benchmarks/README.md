@@ -4,6 +4,13 @@ The benchmark runner measures native kernels across Neutron, GCC, Clang, Go,
 and Rust. The [full report](neutron-benchmarks.pdf) also compares Neutron and
 Go on concurrent workloads, and Neutron and Rust on short process fixtures.
 
+The published [GitHub Actions run](https://github.com/n1sc/ntsc/actions/runs/49235359278)
+measured [compiler commit `22599e6`](https://github.com/n1sc/ntsc/commit/22599e6440ebeb27bd9c179ed5c7fdeb7df93461)
+on an Intel Xeon 6975P-C on December 14, 2026. It used one logical CPU for
+the six native kernels and four startup fixtures, and four logical CPUs for
+the eleven concurrency workloads. The `neutron-benchmarks` artifact includes
+the raw samples, checksums, and toolchain versions.
+
 ## Reproduce the results
 
 Install GCC, Clang, Go, and stable Rust. From the repository root, run

@@ -109,14 +109,15 @@ and run `ntsc run` again to print `sum of squares: 30`. The project manifest,
 
 [![Median runtime in milliseconds for six single-core workloads across Neutron, GCC, Clang, Go, and Rust](benchmarks/results.svg)](benchmarks/neutron-benchmarks.pdf)
 
-Neutron completed the 192 × 192 matrix product in **6.24 ms**, the fastest
-median in that row. Across all six workloads, Neutron took **1.08×** the time
-of the fastest implementation per workload (geometric mean).
+The 192 × 192 matrix product took **3.43 ms** in Neutron, **3.24 ms** in Clang C,
+and **4.26 ms** in Rust. Across the six kernels, Neutron took **1.08×** the
+fastest time per workload (geometric mean).
 
-The runner checks each result and reports the median of seven runs after two
-warmups. It interleaves release executables in randomized order on one logical
-CPU of an Intel Core i3-8130U running Linux. Timings include process startup,
-computation, and cleanup. They exclude compilation.
+The [December 14, 2026 GitHub Actions run](https://github.com/n1sc/ntsc/actions/runs/49235359278)
+used an Intel Xeon 6975P-C on Linux. The runner checked every result and
+interleaved release executables in randomized order on one logical CPU.
+Each median covers seven runs after two warmups, including process startup,
+computation, and cleanup. Compilation is excluded.
 
 [Full report with concurrency and startup tests (PDF)](benchmarks/neutron-benchmarks.pdf) ·
 [Reproduce the measurements](benchmarks/README.md) ·
