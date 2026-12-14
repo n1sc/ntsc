@@ -2557,6 +2557,21 @@ mod tests {
     }
 
     #[test]
+    fn array_fill_preserves_scalar_bits_and_capacity_limits() {
+        for value in [0, -1, i64::MIN, 0x1234_5678_9abc_def0] {
+            let array = array_fill(value, 513, 8, 0);
+            assert_eq!(array_to_vec(array), vec![value; 513]);
+            array_drop(array);
+        }
+        let empty = array_fill(7, 0, 8, 0);
+        assert_ne!(empty, NULL);
+        assert_eq!(array_len(empty), 0);
+        array_drop(empty);
+        assert_eq!(array_fill(0, -1, 8, 0), NULL);
+        assert_eq!(array_fill(0, MAX_INITIAL_CAPACITY as i64 + 1, 8, 0), NULL);
+    }
+
+    #[test]
     fn array_new_clamps_hostile_capacities() {
         let huge = array_new(8, i64::MAX, 0);
         assert_ne!(huge, NULL);

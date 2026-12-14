@@ -403,7 +403,20 @@ pub(crate) fn bind_scalar_array_buffer<'ctx>(
     )
     .into_pointer_value();
     let length = match known_length {
-        Some(length) => fn_ctx.context.i64_type().const_int(length, false),
+        Some(length) => {
+            // A rejected fill has no buffer, even when its count is a literal.
+            let missing = fn_ctx.builder.build_is_null(data, "scalar_array_missing")?;
+            let i64_ty = fn_ctx.context.i64_type();
+            fn_ctx
+                .builder
+                .build_select(
+                    missing,
+                    i64_ty.const_zero(),
+                    i64_ty.const_int(length, false),
+                    "scalar_array_length",
+                )?
+                .into_int_value()
+        }
         None => {
             let length_fn = fn_ctx
                 .module
