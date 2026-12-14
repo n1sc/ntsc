@@ -28,7 +28,7 @@ pub(crate) fn declare_runtime_functions(
                 $name,
                 $ret.fn_type(&[$($param.into()),*], false),
                 extern_linkage,
-            );
+            )
         };
     }
 
@@ -91,7 +91,12 @@ pub(crate) fn declare_runtime_functions(
     // `get_message` borrows the pending message while `take_message`
     // consumes it.
 
-    declare!("ntsc_throw", i64_ty, i64_ty);
+    let throw = declare!("ntsc_throw", i64_ty, i64_ty);
+    let cold = inkwell::attributes::Attribute::get_named_enum_kind_id("cold");
+    throw.add_attribute(
+        inkwell::attributes::AttributeLoc::Function,
+        ctx.create_enum_attribute(cold, 0),
+    );
 
     declare!("ntsc_rethrow", i64_ty, i64_ty);
 

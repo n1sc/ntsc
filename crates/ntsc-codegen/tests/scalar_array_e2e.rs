@@ -196,6 +196,78 @@ fun main() {
 }
 
 #[test]
+fn rejected_literal_fill_has_no_accessible_elements() {
+    let source = r#"use arrays
+fun main() {
+    var array[int] values = arrays.fill(42, 1048577)
+    say("length: " + arrays.length(values))
+    if (arrays.is_empty(values)) {
+        try {
+            values[0] = 1
+        } catch (err) {
+            say("write: " + err)
+        }
+    }
+}
+"#;
+    for (name, optimization) in [
+        ("rejected_fill_debug", inkwell::OptimizationLevel::None),
+        (
+            "rejected_fill_release",
+            inkwell::OptimizationLevel::Aggressive,
+        ),
+    ] {
+        assert_eq!(
+            run_with_optimization(name, source, optimization),
+            "length: 0\nwrite: array index out of bounds"
+        );
+    }
+}
+
+#[test]
+fn unit_stride_loops_keep_wrapping_and_checked_index_semantics() {
+    let source = r#"use arrays
+fun main() {
+    var array[int] a = arrays.fill(0, 3)
+    var array[int] b = arrays.fill(6, 3)
+    var int large = 9223372036854775807
+    var int i = 0
+    try {
+        while (i < 3) {
+            a[i + large + large + 2] = b[i] + i
+            i = i + 1
+        }
+    } catch (err) {
+        say("overflow: " + err)
+    }
+    say("last: " + a[2])
+    i = -1
+    try {
+        while (i < 2) {
+            a[i] = 42
+            i = i + 1
+        }
+    } catch (err) {
+        say("index: " + err)
+    }
+    say("stopped: " + i)
+}
+"#;
+    assert_eq!(
+        run("unit_stride_debug", source),
+        "overflow: integer addition overflow\nlast: 0\nindex: array index out of bounds\nstopped: -1"
+    );
+    assert_eq!(
+        run_with_optimization(
+            "unit_stride_release",
+            source,
+            inkwell::OptimizationLevel::Aggressive
+        ),
+        "last: 8\nindex: array index out of bounds\nstopped: -1"
+    );
+}
+
+#[test]
 fn nonescaping_scalar_arrays_keep_bounds_and_value_semantics() {
     let source = r#"use arrays
 fun main() {
